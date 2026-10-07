@@ -177,3 +177,31 @@ func TestAConfigThatDoesNotReadIsNamed(t *testing.T) {
 		t.Fatalf("Decode of a damaged config = %v, want an error naming it", err)
 	}
 }
+
+// Taking a call back is an update of the call to canceled, in its account; a
+// refusal is an error, so the next pass asks again.
+func TestACallIsCanceledWithTheDocumentedRequest(t *testing.T) {
+	var got *http.Request
+	var status string
+	client := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		_ = r.ParseForm()
+		status = r.PostForm.Get("Status")
+		_, _ = w.Write([]byte(`{"sid":"CA123","status":"canceled"}`))
+	})
+	if err := client.CancelCall(context.Background(), testConfig, "CA123"); err != nil {
+		t.Fatal(err)
+	}
+	if got.Method != http.MethodPost || got.URL.Path != "/2010-04-01/Accounts/"+testConfig.AccountSID+"/Calls/CA123.json" ||
+		status != "canceled" {
+		t.Fatalf("%s %s Status=%q", got.Method, got.URL.Path, status)
+	}
+	if user, _, ok := got.BasicAuth(); !ok || user != testConfig.AccountSID {
+		t.Errorf("basic auth user = %q", user)
+	}
+
+	refusing := serve(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	if err := refusing.CancelCall(context.Background(), testConfig, "CA123"); err == nil {
+		t.Fatal("a refused cancellation was taken as done")
+	}
+}

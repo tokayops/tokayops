@@ -418,6 +418,11 @@ type BeginAttemptRequest struct {
 	// inside one.
 	BoundContext BoundContext
 
+	// Capacity is what the account of a call allows. A call is begun only
+	// with it: the store reserves the account's room before the request goes
+	// out, so the provider never queues what this system has not counted.
+	Capacity *CallCapacity
+
 	// ErrorClass and Summary describe a preparation that failed, and are what
 	// the journal keeps instead of an attempt.
 	ErrorClass string
@@ -462,6 +467,14 @@ const (
 	BeginUncertain BeginOutcome = "uncertain_begin"
 
 	BeginNotFound BeginOutcome = "not_found"
+
+	// BeginCoalesced: the person was called within the window, and this call
+	// ended as covered by that one.
+	BeginCoalesced BeginOutcome = "coalesced"
+
+	// BeginWaiting: the person's call slot or the account's capacity is held,
+	// and the commitment goes back to the queue untouched.
+	BeginWaiting BeginOutcome = "waiting"
 )
 
 // BeginAttemptResult is what the worker needs to make the call: the attempt it

@@ -44,6 +44,10 @@ type fakeCaller struct {
 	made    []Call
 	madeVia []model.TwilioConfig
 	asked   []model.TwilioConfig
+
+	canceled    []string
+	canceledVia []model.TwilioConfig
+	cancelErr   error
 }
 
 func (c *fakeCaller) CreateCall(_ context.Context, cfg model.TwilioConfig, call Call) (string, error) {
@@ -53,6 +57,12 @@ func (c *fakeCaller) CreateCall(_ context.Context, cfg model.TwilioConfig, call 
 		return "", c.err
 	}
 	return "CA9", nil
+}
+
+func (c *fakeCaller) CancelCall(_ context.Context, cfg model.TwilioConfig, sid string) error {
+	c.canceled = append(c.canceled, sid)
+	c.canceledVia = append(c.canceledVia, cfg)
+	return c.cancelErr
 }
 
 func (c *fakeCaller) CallStatus(_ context.Context, cfg model.TwilioConfig, _ string) (string, error) {
@@ -166,16 +176,47 @@ func TestPreparationDecidesWhereTheCallGoes(t *testing.T) {
 }
 
 // Inside a generation the integration is not chosen again: the store keeps the
-// bound one, and the channel proposes none.
+// bound one, and the channel proposes none. The limits it brings are the bound
+// account's, as configured now.
 func TestABoundGenerationKeepsItsIntegration(t *testing.T) {
-	channel := NewChannel(&fakeDirectory{contact: verified("+79161234567"),
-		integrations: []*model.Integration{twilioRow("ru-1", "+79990000001", 1, "+7")}},
-		&fakeCaller{}, "https://tokay.example")
+	row := twilioRow("ru-1", "+79990000001", 1, "+7")
+	cfg, _ := json.Marshal(model.TwilioConfig{AccountSID: "AC" + strings.Repeat("0", 31) + "1",
+		AuthToken: "t", FromNumber: "+79990000001", Coverage: []string{"+7"}, CPS: 2, MaxConcurrent: 3})
+	row.Config = cfg
+	directory := &fakeDirectory{contact: verified("+79161234567"), integrations: []*model.Integration{row}}
+	channel := NewChannel(directory, &fakeCaller{}, "https://tokay.example")
 	intent := callIntent(t)
 	intent.GenerationBound, intent.BoundEndpoint = true, "+79161234567"
+	scope := "AC" + strings.Repeat("0", 31) + "1"
+	intent.BoundContext, _ = outbound.BoundContext{IntegrationID: "ru-1", AccountScope: scope}.Encode()
 	req := prepared(channel.Prepare(context.Background(), intent))
 	if req.Preparation != outbound.PreparationReady || !req.BoundContext.Empty() {
 		t.Fatalf("a bound generation: %s, context %+v", req.Preparation, req.BoundContext)
+	}
+	if req.Capacity == nil || *req.Capacity != (outbound.CallCapacity{
+		AccountScope: scope, CPS: 2, MaxConcurrent: 3}) {
+		t.Fatalf("the bound account's limits: %+v", req.Capacity)
+	}
+
+	// A binding that can no longer place a call waits, and spends nothing:
+	// here the integration has been moved to another account since.
+	intent.BoundContext, _ = outbound.BoundContext{IntegrationID: "ru-1",
+		AccountScope: "AC" + strings.Repeat("0", 31) + "9"}.Encode()
+	if req := prepared(channel.Prepare(context.Background(), intent)); req.Preparation != outbound.PreparationTransient ||
+		req.ErrorClass != "binding_unusable" || req.Capacity != nil {
+		t.Fatalf("a binding on another account: %s %s %+v", req.Preparation, req.ErrorClass, req.Capacity)
+	}
+}
+
+// A new generation brings the limits of the integration it chose.
+func TestACallBringsItsAccountsLimits(t *testing.T) {
+	channel := NewChannel(&fakeDirectory{contact: verified("+79161234567"),
+		integrations: []*model.Integration{twilioRow("ru-1", "+79990000001", 1, "+7")}},
+		&fakeCaller{}, "https://tokay.example")
+	req := prepared(channel.Prepare(context.Background(), callIntent(t)))
+	if req.Capacity == nil || *req.Capacity != (outbound.CallCapacity{
+		AccountScope: req.BoundContext.AccountScope, CPS: 1, MaxConcurrent: 1}) || req.BoundContext.AccountScope == "" {
+		t.Fatalf("a new call's limits: %+v, context %+v", req.Capacity, req.BoundContext)
 	}
 }
 
@@ -347,4 +388,43 @@ func TestABindingIsUsableOnlyAsItWasMade(t *testing.T) {
 			t.Fatalf("a rotated token was not used: %+v", result)
 		}
 	})
+}
+
+// Only a call nobody has answered is taken back; an answered one is left to
+// end, and the store's own "nothing heard yet" counts as not answered.
+func TestOnlyAnUnansweredCallIsRevocable(t *testing.T) {
+	channel := NewChannel(&fakeDirectory{}, &fakeCaller{}, "https://tokay.example")
+	for status, want := range map[string]bool{
+		"accepted": true, "queued": true, "initiated": true, "ringing": true,
+		"in-progress": false, "completed": false, "busy": false, "no-answer": false,
+		"failed": false, "canceled": false, "": false,
+	} {
+		if got := channel.Revocable(status); got != want {
+			t.Errorf("Revocable(%q) = %v, want %v", status, got, want)
+		}
+	}
+}
+
+// A call is taken back through the account it was placed on, even when its
+// integration has been switched off since.
+func TestACallIsTakenBackThroughItsAccount(t *testing.T) {
+	row := twilioRow("ru-1", "+79990000001", 1, "+7")
+	row.Enabled = false
+	caller := &fakeCaller{}
+	channel := NewChannel(&fakeDirectory{integrations: []*model.Integration{row}}, caller, "https://tokay.example")
+	ref := outbound.EffectRef{ExternalRef: "CA7", Context: outbound.BoundContext{
+		IntegrationID: "ru-1", AccountScope: "AC" + strings.Repeat("0", 31) + "1"}}
+	if err := channel.Revoke(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if len(caller.canceled) != 1 || caller.canceled[0] != "CA7" ||
+		caller.canceledVia[0].AccountSID != ref.Context.AccountScope {
+		t.Fatalf("canceled %v via %+v", caller.canceled, caller.canceledVia)
+	}
+
+	// Another account does not have the call, and is not asked.
+	ref.Context.AccountScope = "AC" + strings.Repeat("0", 31) + "9"
+	if err := channel.Revoke(context.Background(), ref); err == nil || len(caller.canceled) != 1 {
+		t.Fatalf("a call on another account: %v, canceled %v", err, caller.canceled)
+	}
 }

@@ -218,16 +218,8 @@ func (s *Store) ReservePhoneCall(ctx context.Context, req PhoneCallRequest) (*Ph
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO call_capacity (account_scope) VALUES ($1) ON CONFLICT DO NOTHING`, req.AccountScope); err != nil {
-		return nil, err
-	}
-	var nextFree, now time.Time
-	if err := tx.QueryRowContext(ctx,
-		`SELECT next_free_at FROM call_capacity WHERE account_scope = $1 FOR UPDATE`, req.AccountScope).Scan(&nextFree); err != nil {
-		return nil, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+	nextFree, now, err := lockAccountTx(ctx, tx, req.AccountScope)
+	if err != nil {
 		return nil, err
 	}
 
@@ -250,24 +242,18 @@ func (s *Store) ReservePhoneCall(ctx context.Context, req PhoneCallRequest) (*Ph
 		}
 		return nil, err
 	}
-	if refused, err := accountCapacityTx(ctx, tx, req, now, nextFree); err != nil || refused != nil {
+	if refused, err := accountCapacityTx(ctx, tx, req.AccountScope, req.MaxConcurrent, now, nextFree); err != nil || refused != nil {
 		if refused != nil {
 			return nil, refused
 		}
 		return nil, err
 	}
 
-	reservation := &PhoneReservation{ID: uuid.New().String(), HoldUntil: now.Add(req.Hold)}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO call_reservations (id, account_scope, purpose, user_id, from_number, created_at, hold_until)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		reservation.ID, req.AccountScope, req.Purpose, req.UserID, req.FromNumber, now, reservation.HoldUntil); err != nil {
-		return nil, err
-	}
-	interval := time.Second / time.Duration(req.CPS)
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE call_capacity SET next_free_at = $2 WHERE account_scope = $1`,
-		req.AccountScope, now.Add(interval)); err != nil {
+	reservation, err := spendAccountTx(ctx, tx, accountSpend{
+		AccountScope: req.AccountScope, CPS: req.CPS, Purpose: req.Purpose, UserID: req.UserID,
+		FromNumber: req.FromNumber, Now: now, Hold: req.Hold,
+	})
+	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -325,26 +311,90 @@ func phoneAllowanceTx(ctx context.Context, tx *sql.Tx, req PhoneCallRequest, now
 	return nil, nil
 }
 
+// lockAccountTx takes the account's capacity row, creating it on first use,
+// and reads the time after the lock is held: what the account is doing is
+// reckoned from the moment this transaction may act on it, not from when it
+// started waiting.
+func lockAccountTx(ctx context.Context, tx *sql.Tx, scope string) (nextFree, now time.Time, err error) {
+	if _, err = tx.ExecContext(ctx,
+		`INSERT INTO call_capacity (account_scope) VALUES ($1) ON CONFLICT DO NOTHING`, scope); err != nil {
+		return
+	}
+	if err = tx.QueryRowContext(ctx,
+		`SELECT next_free_at FROM call_capacity WHERE account_scope = $1 FOR UPDATE`, scope).Scan(&nextFree); err != nil {
+		return
+	}
+	err = tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now)
+	return
+}
+
 // accountCapacityTx is the account's side, under the capacity row's lock: no
 // more calls alive at once than the account allows, and none sooner than its
-// rate. A reservation is alive until it is given back or its hold ends; one
-// that is never given back still ends.
-func accountCapacityTx(ctx context.Context, tx *sql.Tx, req PhoneCallRequest, now, nextFree time.Time) (*PhoneCallRefused, error) {
+// rate.
+//
+// A reservation is alive until it is given back or its hold ends. One made for
+// a delivery attempt is also over once its call is: the object it made has
+// ended one way or another, or the request it was for went out to nobody - any
+// outcome but accepted and ambiguous. Nothing gives it back; the count reads
+// it. One whose request ended in doubt and named no object holds to the end:
+// that call may be ringing.
+func accountCapacityTx(ctx context.Context, tx *sql.Tx, scope string, maxConcurrent int,
+	now, nextFree time.Time) (*PhoneCallRefused, error) {
+
 	var live int
 	var soonest sql.NullTime
 	if err := tx.QueryRowContext(ctx, `
-		SELECT count(*), min(hold_until) FROM call_reservations
-		WHERE account_scope = $1 AND released_at IS NULL AND hold_until > $2`,
-		req.AccountScope, now).Scan(&live, &soonest); err != nil {
+		SELECT count(*), min(r.hold_until) FROM call_reservations r
+		WHERE r.account_scope = $1 AND r.released_at IS NULL AND r.hold_until > $2
+		  AND NOT EXISTS (SELECT 1 FROM outbound_effects e
+		                  WHERE e.attempt_id = r.attempt_id AND e.state <> 'in_progress')
+		  AND NOT EXISTS (SELECT 1 FROM outbound_attempts a
+		                  WHERE a.id = r.attempt_id AND a.finished_at IS NOT NULL
+		                    AND a.outcome NOT IN ('accepted', 'ambiguous'))`,
+		scope, now).Scan(&live, &soonest); err != nil {
 		return nil, err
 	}
-	if live >= req.MaxConcurrent {
+	if live >= maxConcurrent {
 		return &PhoneCallRefused{Reason: PhoneRefusedBusy, RetryAfter: soonest.Time.Sub(now)}, nil
 	}
 	if nextFree.After(now) {
 		return &PhoneCallRefused{Reason: PhoneRefusedBusy, RetryAfter: nextFree.Sub(now)}, nil
 	}
 	return nil, nil
+}
+
+// accountSpend is one reservation of an account's capacity.
+type accountSpend struct {
+	AccountScope string
+	CPS          int
+	Purpose      string
+	UserID       string
+	FromNumber   string
+	AttemptID    string
+	Now          time.Time
+	Hold         time.Duration
+}
+
+// spendAccountTx writes the reservation and moves the account's next free
+// moment by one call's share of its rate. The caller holds the capacity row
+// and has counted.
+func spendAccountTx(ctx context.Context, tx *sql.Tx, spend accountSpend) (*PhoneReservation, error) {
+	reservation := &PhoneReservation{ID: uuid.New().String(), HoldUntil: spend.Now.Add(spend.Hold)}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO call_reservations (id, account_scope, purpose, user_id, from_number, attempt_id,
+			created_at, hold_until)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		reservation.ID, spend.AccountScope, spend.Purpose, nilIfEmpty(spend.UserID),
+		nilIfEmpty(spend.FromNumber), nilIfEmpty(spend.AttemptID), spend.Now, reservation.HoldUntil); err != nil {
+		return nil, err
+	}
+	interval := time.Second / time.Duration(spend.CPS)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE call_capacity SET next_free_at = $2 WHERE account_scope = $1`,
+		spend.AccountScope, spend.Now.Add(interval)); err != nil {
+		return nil, err
+	}
+	return reservation, nil
 }
 
 // ReleasePhoneReservation gives capacity back early, when the call is known not

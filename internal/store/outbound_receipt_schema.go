@@ -126,6 +126,30 @@ func applyReceiptSchema(ctx context.Context, tx *sql.Tx) error {
 				ON outbound_provider_events (received_at) WHERE state = 'unmatched'`,
 		},
 		{
+			// A call is taken back once nobody needs it: when that was first
+			// asked for, and when to ask again after a request that failed.
+			what: "add the revocation to the objects",
+			sql: `ALTER TABLE outbound_effects
+				ADD COLUMN IF NOT EXISTS revoke_requested_at TIMESTAMPTZ,
+				ADD COLUMN IF NOT EXISTS revoke_next_at TIMESTAMPTZ`,
+		},
+		{
+			// The calls whose obligation was withdrawn while they were under
+			// way: the revocation pass reads only these, every second.
+			what: "index the withdrawn waits",
+			sql: `CREATE INDEX IF NOT EXISTS idx_outbound_intents_withdrawn_waits
+				ON outbound_intents (id)
+				WHERE status = 'awaiting_receipt' AND obligation_withdrawn_at IS NOT NULL`,
+		},
+		{
+			// A person's calls that have not been placed: what a call that is
+			// no longer needed for its own alert may still be covering.
+			what: "index the calls waiting for a person",
+			sql: `CREATE INDEX IF NOT EXISTS idx_outbound_intents_phone_waiting
+				ON outbound_intents (target_ref)
+				WHERE provider = 'phone' AND status = 'pending'`,
+		},
+		{
 			what: "index the inbox by attempt",
 			sql: `CREATE INDEX IF NOT EXISTS idx_outbound_provider_events_attempt
 				ON outbound_provider_events (attempt_id)`,

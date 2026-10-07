@@ -51,6 +51,13 @@ type receiptStore interface {
 	UnmatchedProviderEvents(ctx context.Context, limit int) ([]string, error)
 }
 
+// revocationStore is what a family that takes back calls needs on top: the
+// calls nobody needs any more, and the record that the provider was asked.
+type revocationStore interface {
+	ClaimDueRevocations(ctx context.Context, family string, providers []string, limit int) ([]EffectRef, error)
+	RecordRevocation(ctx context.Context, ref EffectRef) error
+}
+
 // Channel is one provider as the worker sees it: whether a call may be made,
 // how to make it, and what the answer means.
 type Channel interface {
@@ -75,6 +82,12 @@ type Worker struct {
 	translators map[string]EffectTranslator
 	receiving   map[string]ReceiptChannel
 	polling     atomic.Bool
+
+	// revocations and revoking are set when a channel can take back what it
+	// made. Their pass runs apart from the poll's.
+	revocations revocationStore
+	revoking    map[string]RevokingChannel
+	revokePass  atomic.Bool
 
 	inflight atomic.Int64
 	ticks    atomic.Uint64
@@ -166,6 +179,19 @@ func NewLaneWorker(family, lane string, st outboundStore, workerID string,
 		}
 		w.translators[provider] = receiving
 		w.receiving[provider] = receiving
+
+		if revoking, ok := channel.(RevokingChannel); ok {
+			if w.revocations == nil {
+				revocations, ok := st.(revocationStore)
+				if !ok {
+					return nil, fmt.Errorf("outbound: provider %s takes back what it made, and the store cannot say what",
+						provider)
+				}
+				w.revocations = revocations
+				w.revoking = map[string]RevokingChannel{}
+			}
+			w.revoking[provider] = revoking
+		}
 	}
 	return w, nil
 }
@@ -277,6 +303,9 @@ func (w *Worker) tick(ctx context.Context) {
 
 	if w.receipts != nil {
 		w.pollReceipts(ctx)
+	}
+	if w.revocations != nil {
+		w.revokeCalls(ctx)
 	}
 
 	free := w.pool - int(w.inflight.Load())

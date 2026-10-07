@@ -107,6 +107,7 @@ const (
 	TimelineHandedOver        TimelineKind = "handed_over"
 	TimelineNotPlaced         TimelineKind = "not_placed"
 	TimelineNoContact         TimelineKind = "no_contact"
+	TimelineCoalesced         TimelineKind = "coalesced"
 	TimelineAssumedAccepted   TimelineKind = "assumed_accepted"
 	TimelineFailed            TimelineKind = "failed"
 	TimelineExpired           TimelineKind = "expired"
@@ -306,6 +307,18 @@ func decidePreparation(in Input) (Transition, error) {
 				Timeline:   TimelineNoContact,
 			},
 			Row: "T4c",
+		}, nil
+
+	case PreparationCoalesced:
+		// Not a delivery of its own and not a failure: the escalation goes on
+		// by time, as after any call.
+		return Transition{
+			To: StatusCoalesced,
+			Effects: Effects{
+				ClearLease: true,
+				Timeline:   TimelineCoalesced,
+			},
+			Row: "T4s",
 		}, nil
 
 	default:

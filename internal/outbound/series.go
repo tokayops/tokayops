@@ -61,7 +61,8 @@ func lanePool(family, lane string, policy Policy) (int, error) {
 func Statuses() []Status {
 	return []Status{StatusPending, StatusSending, StatusIdle, StatusManualReview,
 		StatusAwaitingReceipt,
-		StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact}
+		StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact,
+		StatusCoalesced}
 }
 
 // RecoveryTargets is every status recovery can move a commitment to when its

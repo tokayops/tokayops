@@ -776,7 +776,12 @@ func TestErasureCoversEveryUserDataSource(t *testing.T) {
 		// The calls a person asked for stay, with the number blanked: the log
 		// is what the account paid for and what the allowance counted. The id
 		// is this system's own, like users.id.
-		"phone_calls_log.user_id":                 true,
+		"phone_calls_log.user_id": true,
+		// A person's call slot names them and the commitment that last
+		// called them: two of this system's own ids, nothing about the
+		// person. Kept so that a call to an erased person still goes
+		// through the same door as any other.
+		"call_slots.user_id":                      true,
 		"users.id":                                true,
 		"users.role":                              true,
 		"schedule_revisions.created_by":           true,

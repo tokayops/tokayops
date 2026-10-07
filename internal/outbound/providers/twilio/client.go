@@ -1,6 +1,7 @@
 // Package twilio places voice calls through the Twilio REST API.
 //
-// This build has one operation: create a call that speaks a short text. The
+// A call is created to speak a short text, asked about, and taken back while
+// nobody has answered it. The
 // calls that verify a person's number and test their Do Not Disturb settings
 // use it synchronously, from the request of the person standing at the form;
 // they are not commitments of the delivery domain.
@@ -180,4 +181,29 @@ func (c *Client) CallStatus(ctx context.Context, cfg model.TwilioConfig, sid str
 		return "", fmt.Errorf("twilio said nothing readable about call %s", sid)
 	}
 	return call.Status, nil
+}
+
+// CancelCall asks Twilio to take a call back. Twilio cancels a call that is
+// queued or ringing and leaves one that was answered as it is; either way the
+// call's own status says what became of it, and that is read separately.
+func (c *Client) CancelCall(ctx context.Context, cfg model.TwilioConfig, sid string) error {
+	endpoint := fmt.Sprintf("%s/2010-04-01/Accounts/%s/Calls/%s.json",
+		strings.TrimRight(c.BaseURL, "/"), url.PathEscape(cfg.AccountSID), url.PathEscape(sid))
+	form := url.Values{"Status": {"canceled"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(cfg.AccountSID, cfg.AuthToken)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("twilio answered HTTP %d to taking back call %s", resp.StatusCode, sid)
+	}
+	return nil
 }

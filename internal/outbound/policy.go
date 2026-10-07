@@ -188,6 +188,22 @@ const (
 	// seconds; for a call whose answer was lost that is several real calls a
 	// minute.
 	PhoneRetryFloor = time.Minute
+
+	// PhoneSlotWindow is how long after a call that may have rung the person
+	// is not called again for another commitment. A rate, not a claim that the
+	// first call woke anybody.
+	PhoneSlotWindow = 5 * time.Minute
+
+	// PhoneCapacityRecheck is the longest a call waits before it asks the
+	// account again. A held reservation is given back when its call ends,
+	// which nothing announces, so the wait is short and bounded rather than
+	// the hold's own end.
+	PhoneCapacityRecheck = 5 * time.Second
+
+	// PhoneRevokeDeadline bounds one request to take a call back, and
+	// PhoneRevokeRetry is when a call whose revocation failed is tried again.
+	PhoneRevokeDeadline = 5 * time.Second
+	PhoneRevokeRetry    = 5 * time.Second
 )
 
 // ReceiptPolicyOf is the wait for the provider's word for a provider whose

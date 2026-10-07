@@ -22,6 +22,7 @@ var (
 	allStatuses = []Status{
 		StatusPending, StatusSending, StatusIdle, StatusManualReview, StatusAwaitingReceipt,
 		StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact,
+		StatusCoalesced,
 	}
 	allVerdicts = Verdicts()
 	allOutcomes = []Outcome{
@@ -34,6 +35,7 @@ var (
 	allForms       = []Form{FormOneShot, FormEditable}
 	allPreparation = []PreparationOutcome{
 		PreparationReady, PreparationPermanent, PreparationTransient, PreparationNoContact,
+		PreparationCoalesced,
 	}
 	allDecisions = []Decision{
 		DecisionAssumeAccepted, DecisionCancel,
@@ -337,6 +339,15 @@ func TestDecideNamedRows(t *testing.T) {
 				Preparation: PreparationNoContact,
 			},
 			to: StatusNoContact, row: "T4c",
+		},
+		{
+			name: "the person was called a moment ago",
+			in: Input{
+				Intent:      Intent{Status: StatusPending},
+				Trigger:     TriggerPreparation,
+				Preparation: PreparationCoalesced,
+			},
+			to: StatusCoalesced, row: "T4s",
 		},
 		{
 			name: "a call accepted while the alert was being acknowledged still waits",

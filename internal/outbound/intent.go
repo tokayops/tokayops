@@ -97,6 +97,12 @@ const (
 	// so not the reason the escalation behind it stops.
 	StatusNoContact Status = "no_contact"
 
+	// StatusCoalesced is a call that was not placed because the person was
+	// called a moment ago: another commitment's call, within the window that
+	// keeps a storm from ringing one phone over and over. Not a delivery of its
+	// own, and not a failure.
+	StatusCoalesced Status = "coalesced"
+
 	// StatusCanceled is a commitment the domain withdrew. It is not proof that
 	// nothing went out: a send that was already in flight may well have landed.
 	StatusCanceled Status = "canceled"
@@ -105,7 +111,8 @@ const (
 // Terminal reports whether a status is one only an operator can leave.
 func (s Status) Terminal() bool {
 	switch s {
-	case StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact:
+	case StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact,
+		StatusCoalesced:
 		return true
 	default:
 		return false
@@ -182,6 +189,11 @@ const (
 	// provider. The commitment ends without a failure.
 	PreparationNoContact PreparationOutcome = "no_contact"
 
+	// PreparationCoalesced is a call the person's call slot answers instead:
+	// another call reached for them within the window. Decided by the store
+	// under the slot's lock, never by a channel.
+	PreparationCoalesced PreparationOutcome = "coalesced"
+
 	// PreparationTransient is a refusal that may not repeat - a cache that was
 	// not warm, a lookup that failed. The database is still reachable, so the
 	// commitment goes back into the queue with its lease released.
@@ -231,6 +243,13 @@ type Intent struct {
 	// vouching for, must not be placed - the store would send it to the bound
 	// address whatever the channel proposes.
 	BoundEndpoint string
+
+	// BoundContext is what the current generation is bound to beside the
+	// address - for a call, the integration and account it is placed through
+	// - as stored. Undecoded here: a commitment whose context no build can
+	// read is still read, and refused where the context is needed
+	// (DecodeBoundContext), with the reason in its journal.
+	BoundContext json.RawMessage
 
 	// GenerationBound says the current external effect has an address and a
 	// provider key of its own. It is a fact rather than a count: a refusal that

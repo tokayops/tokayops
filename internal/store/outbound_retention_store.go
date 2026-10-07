@@ -160,6 +160,18 @@ func (s *Store) SweepDeliveryHistory(ctx context.Context, cutoff time.Time, chun
 	}
 	deleted.Outbox = outbox
 
+	// The capacity calls took, once nothing can count it any more: every
+	// count reads only holds that have not ended.
+	reservations, err := execCount(ctx, tx, `
+		WITH doomed AS (
+			SELECT id FROM call_reservations WHERE hold_until < $1
+			ORDER BY hold_until, id LIMIT $2 FOR UPDATE SKIP LOCKED)
+		DELETE FROM call_reservations r USING doomed WHERE r.id = doomed.id`, cutoff, chunk)
+	if err != nil {
+		return outbound.SweepResult{}, err
+	}
+	deleted.Reservations = reservations
+
 	if err := tx.Commit(); err != nil {
 		return outbound.SweepResult{}, err
 	}

@@ -94,17 +94,51 @@ func snapshotOf(t *testing.T, begun outbound.BeginAttemptResult) keys.RenderSnap
 func beginOne(t *testing.T, s *Store, intentID, token string) outbound.BeginAttemptResult {
 	t.Helper()
 
-	result, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
+	req := outbound.BeginAttemptRequest{
 		IntentID:      intentID,
 		LeaseToken:    token,
 		WorkerID:      "worker-1",
 		Preparation:   outbound.PreparationReady,
 		BoundEndpoint: "C0001",
-	})
+	}
+	req.BoundContext, req.Capacity = callAccount(t, s, intentID, outbound.BoundContext{})
+	result, err := s.BeginAttempt(context.Background(), req)
 	if err != nil {
 		t.Fatalf("begin an attempt: %v", err)
 	}
 	return result
+}
+
+// testAccount is the account a test's calls go through when the test does not
+// say: its limits wide enough that no test about something else waits for it.
+var testAccount = outbound.BoundContext{IntegrationID: "tw-test", AccountScope: "AC-test", FromNumber: "+15005550006"}
+
+// callAccount is what a call's preparation brings, as the channel would: the
+// context proposed for a new generation, and the limits of the account the
+// call goes through - the bound one, inside a generation. Nothing for any
+// provider but the phone.
+func callAccount(t *testing.T, s *Store, intentID string,
+	proposed outbound.BoundContext) (outbound.BoundContext, *outbound.CallCapacity) {
+	t.Helper()
+	intent, err := s.GetIntent(context.Background(), intentID)
+	if err != nil {
+		t.Fatalf("read %s: %v", intentID, err)
+	}
+	if intent == nil || intent.Provider != keys.ProviderPhone {
+		return proposed, nil
+	}
+	if proposed.Empty() {
+		proposed = testAccount
+	}
+	scope := proposed.AccountScope
+	if intent.GenerationBound {
+		bound, err := outbound.DecodeBoundContext(intent.BoundContext)
+		if err != nil {
+			t.Fatalf("read what %s is bound to: %v", intentID, err)
+		}
+		scope = bound.AccountScope
+	}
+	return proposed, &outbound.CallCapacity{AccountScope: scope, CPS: 1000, MaxConcurrent: 1000}
 }
 
 // expireLease makes a lease look abandoned, which is the only way to reach the

@@ -28,6 +28,15 @@ import "fmt"
 // account_scope is the provider's account id rather than an integration id: two
 // integrations on one account share its limits, and deleting and recreating an
 // integration must not forget what the account is doing.
+//
+// call_slots is the one row per person every call to them goes through. It
+// holds who has the slot and nothing about whether it is held: that is read
+// from the owner's commitment and its attempts each time (callSlotState), so
+// none of the many ways a commitment ends has to remember to give it back.
+// A row is made the first time a call to the person is begun, before anybody
+// owns it, so there is always a row to lock. Neither column is a foreign key:
+// users are never deleted, and retention deletes commitments long after the
+// window has closed - a slot whose owner is gone is free.
 func (s *Store) applyPhoneSchema() error {
 	if _, err := s.db.Exec(`
 	CREATE TABLE IF NOT EXISTS user_contacts (
@@ -83,6 +92,14 @@ func (s *Store) applyPhoneSchema() error {
 		ON call_reservations (account_scope, hold_until) WHERE released_at IS NULL;
 	CREATE INDEX IF NOT EXISTS idx_call_reservations_user
 		ON call_reservations (user_id, hold_until) WHERE released_at IS NULL;
+	CREATE INDEX IF NOT EXISTS idx_call_reservations_attempt
+		ON call_reservations (attempt_id) WHERE attempt_id IS NOT NULL;
+
+	CREATE TABLE IF NOT EXISTS call_slots (
+		user_id         TEXT PRIMARY KEY,
+		owner_intent_id TEXT,
+		taken_at        TIMESTAMPTZ
+	);
 	`); err != nil {
 		return fmt.Errorf("build the phone tables: %w", err)
 	}

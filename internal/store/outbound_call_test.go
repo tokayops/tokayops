@@ -22,9 +22,11 @@ var (
 
 func beginCall(t *testing.T, s *Store, intentID, token string, via outbound.BoundContext) outbound.BeginAttemptResult {
 	t.Helper()
+	proposed, capacity := callAccount(t, s, intentID, via)
 	result, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
 		IntentID: intentID, LeaseToken: token, WorkerID: "worker-1",
-		Preparation: outbound.PreparationReady, BoundEndpoint: "+79161234567", BoundContext: via,
+		Preparation: outbound.PreparationReady, BoundEndpoint: "+79161234567", BoundContext: proposed,
+		Capacity: capacity,
 	})
 	if err != nil || result.Outcome != outbound.BeginStarted {
 		t.Fatalf("begin: %+v, %v", result, err)
@@ -200,7 +202,7 @@ func TestACallIsNotRepeatedWithinAMinute(t *testing.T) {
 		}
 	})
 	t.Run("after a worker died", func(t *testing.T) {
-		_, intentID := admitCall(t, s)
+		_, intentID := admitCallTo(t, s, "U0002")
 		beginCall(t, s, intentID, claimCall(t, s, intentID), viaRussia)
 		expireLease(t, s, intentID)
 		if _, err := s.RecoverStaleAttempts(context.Background(), outbound.FamilyNotification, 10); err != nil {
@@ -211,7 +213,7 @@ func TestACallIsNotRepeatedWithinAMinute(t *testing.T) {
 		}
 	})
 	t.Run("after a channel that was not ready", func(t *testing.T) {
-		_, intentID := admitCall(t, s)
+		_, intentID := admitCallTo(t, s, "U0003")
 		if _, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
 			IntentID: intentID, LeaseToken: claimCall(t, s, intentID), WorkerID: "worker-1",
 			Preparation: outbound.PreparationTransient, ErrorClass: "contact_lookup_failed",

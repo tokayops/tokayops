@@ -2882,9 +2882,9 @@ func (s *Store) GetMetricsSnapshot(ctx context.Context) (*model.MetricsSnapshot,
 		SELECT due.delivery_family,
 		       COALESCE(EXTRACT(EPOCH FROM (now() - MIN(due.next_attempt_at)
 		           FILTER (WHERE due.status = 'pending' AND due.next_attempt_at <= now()
-		                   `+satelliteMayGo+dmMayGo+`))), 0)::double precision
+		                   `+satelliteMayGo+dmMayGo+callSlotMayGo+`))), 0)::double precision
 		FROM outbound_intents due
-		`+satelliteJoins+dmJoins+`
+		`+satelliteJoins+dmJoins+callSlotJoins+`
 		GROUP BY due.delivery_family`)
 	if err != nil {
 		return nil, fmt.Errorf("outbound queue lateness query: %w", err)

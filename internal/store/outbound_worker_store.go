@@ -114,9 +114,9 @@ func (s *Store) DueSnapshot(ctx context.Context, family string) ([]outbound.Prov
 		             AND due.attempts_in_generation = 0) AS claimable_fresh,
 		       EXTRACT(EPOCH FROM (now() - min(due.next_attempt_at))) AS lateness_seconds
 		FROM outbound_intents due
-		`+satelliteJoins+dmJoins+`
+		`+satelliteJoins+dmJoins+callSlotJoins+`
 		WHERE due.delivery_family = $1 AND due.status = 'pending' AND due.next_attempt_at <= now()
-		  `+satelliteMayGo+dmMayGo+`
+		  `+satelliteMayGo+dmMayGo+callSlotMayGo+`
 		GROUP BY due.provider`, family)
 	if err != nil {
 		return nil, fmt.Errorf("read the queue: %w", err)
@@ -213,12 +213,12 @@ func claimStatement(phase outbound.ClaimPhase) (string, error) {
 		    updated_at = now()
 		FROM (
 			SELECT due.id FROM outbound_intents due
-			` + satelliteJoins + dmJoins + `
+			` + satelliteJoins + dmJoins + callSlotJoins + `
 			WHERE due.delivery_family = $1 AND due.provider = $2 AND due.status = 'pending'
 			  AND due.next_attempt_at <= now()
 			  AND (due.expires_at IS NULL OR due.expires_at > now())
 			  AND (due.locked_until IS NULL OR due.locked_until <= now())
-			  ` + satelliteMayGo + dmMayGo + `
+			  ` + satelliteMayGo + dmMayGo + callSlotMayGo + `
 			  %s
 			ORDER BY %s
 			LIMIT $3
@@ -531,12 +531,32 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		}
 	}
 
+	// A call goes through the person's slot and the account's room, both
+	// taken before the commitment: the order is slot, then the account or the
+	// group, then the commitment. The person is immutable, so reading it
+	// without a lock first is fine.
+	var gate *callGate
+	if req.Preparation == outbound.PreparationReady && req.Capacity != nil {
+		unlocked, err := readIntentTx(ctx, tx, req.IntentID)
+		if err != nil {
+			return outbound.BeginAttemptResult{}, err
+		}
+		if unlocked != nil {
+			if gate, err = enterCallGateTx(ctx, tx, *unlocked, *req.Capacity); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+		}
+	}
+
 	intent, _, err := lockIntentTx(ctx, tx, req.IntentID)
 	if err != nil {
 		return outbound.BeginAttemptResult{}, err
 	}
 	if intent == nil {
 		return outbound.BeginAttemptResult{Outcome: outbound.BeginNotFound}, nil
+	}
+	if req.Capacity != nil && afterCallIntentLock != nil {
+		afterCallIntentLock()
 	}
 
 	var (
@@ -570,6 +590,38 @@ func (s *Store) BeginAttempt(ctx context.Context,
 	case intent.Status != outbound.StatusPending || !token.Valid ||
 		token.String != req.LeaseToken || !leaseAlive:
 		return outbound.BeginAttemptResult{Outcome: outbound.BeginLeaseLost}, nil
+	}
+
+	if req.Preparation == outbound.PreparationReady && intent.Provider == keys.ProviderPhone && gate == nil {
+		return outbound.BeginAttemptResult{}, outboundContractf(
+			"call %s was prepared without its account's limits", intent.ID)
+	}
+	if gate != nil {
+		var wait time.Duration
+		switch {
+		case gate.slot == slotBusy:
+			// Somebody else's call to the person is under way. The claim
+			// will not take this one again until that call has ended.
+		case gate.slot == slotWindow:
+			req.Preparation = outbound.PreparationCoalesced
+			req.ErrorClass = "coalesced"
+			req.Summary = fmt.Sprintf("the person was called within the last %s, for commitment %s",
+				outbound.PhoneSlotWindow, gate.owner)
+		case gate.refused != nil:
+			// The account is full. Its room comes back when a call ends,
+			// which nothing announces, so the call asks again soon rather
+			// than at the end of somebody's hold.
+			wait = min(gate.refused.RetryAfter, outbound.PhoneCapacityRecheck)
+		}
+		if req.Preparation == outbound.PreparationReady && (gate.slot == slotBusy || gate.refused != nil) {
+			if err := waitForCallTx(ctx, tx, req.IntentID, wait); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+			return outbound.BeginAttemptResult{Outcome: outbound.BeginWaiting}, nil
+		}
 	}
 
 	// Whether this build can read the commitment at all, before its answer and
@@ -677,6 +729,13 @@ func (s *Store) BeginAttempt(ctx context.Context,
 	if err != nil {
 		return s.refuseAttempt(ctx, tx, req, *intent, plan, "bound_context_unreadable", err.Error())
 	}
+	if gate != nil && bound.AccountScope != gate.capacity.AccountScope {
+		// The room was counted on one account and the call would go through
+		// another: preparation and the binding read different things.
+		return outbound.BeginAttemptResult{}, outboundContractf(
+			"call %s is bound to account %q and was prepared against %q",
+			intent.ID, bound.AccountScope, gate.capacity.AccountScope)
+	}
 
 	// The key this call is made under. A create carries the generation's own
 	// key, which every retry of it reuses; a change carries one of its own,
@@ -745,6 +804,11 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		nilIfEmpty(req.WorkerID), fingerprintVersion, nullableJSON(effect.Context),
 	); err != nil {
 		return outbound.BeginAttemptResult{}, fmt.Errorf("open the attempt: %w", err)
+	}
+	if gate != nil {
+		if err := takeCallSlotTx(ctx, tx, gate, *intent, attemptID); err != nil {
+			return outbound.BeginAttemptResult{}, err
+		}
 	}
 
 	// How long the promise took to become a call, measured by the database at
@@ -1093,8 +1157,11 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 	result := outbound.BeginAttemptResult{
 		Outcome: outbound.BeginPreparedRetry, AttemptID: recordID, AttemptNo: attemptNo,
 	}
-	if req.Preparation == outbound.PreparationPermanent {
+	switch req.Preparation {
+	case outbound.PreparationPermanent:
 		result.Outcome = outbound.BeginPreparedPermanent
+	case outbound.PreparationCoalesced:
+		result.Outcome = outbound.BeginCoalesced
 	}
 	return result, nil
 }

@@ -100,6 +100,8 @@ type EffectRef struct {
 	// Context is what the attempt that made the object was bound to: the
 	// integration and account to ask with.
 	Context BoundContext
+	// ProviderStatus is the last thing the provider said about the object.
+	ProviderStatus string
 }
 
 // EffectTranslator is the half of a ReceiptChannel that reads an event: what
@@ -159,6 +161,21 @@ type ReceiptChannel interface {
 	// Poll asks the provider where one object stands, and answers with the
 	// event that says so. An error is a failure to ask, not an answer.
 	Poll(ctx context.Context, effect EffectRef) (ProviderEvent, error)
+}
+
+// RevokingChannel is a provider whose objects can be taken back before they
+// take effect: a call nobody has answered yet.
+type RevokingChannel interface {
+	ReceiptChannel
+
+	// Revocable says whether an object in this provider status can still be
+	// taken back. Pure.
+	Revocable(providerStatus string) bool
+
+	// Revoke asks the provider to take the object back. Success means the
+	// provider took the request; what became of the object is read like any
+	// other outcome, by callback or poll.
+	Revoke(ctx context.Context, effect EffectRef) error
 }
 
 // Effect is one external object as the domain folds it.

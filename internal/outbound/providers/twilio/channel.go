@@ -37,6 +37,7 @@ type Directory interface {
 type Caller interface {
 	CreateCall(ctx context.Context, cfg model.TwilioConfig, call Call) (string, error)
 	CallStatus(ctx context.Context, cfg model.TwilioConfig, sid string) (string, error)
+	CancelCall(ctx context.Context, cfg model.TwilioConfig, sid string) error
 }
 
 // CallbackPath is where Twilio reports how a call goes.
@@ -72,7 +73,7 @@ func NewChannel(directory Directory, caller Caller, selfURL string) *Channel {
 	return &Channel{directory: directory, caller: caller, selfURL: strings.TrimRight(selfURL, "/")}
 }
 
-var _ outbound.ReceiptChannel = (*Channel)(nil)
+var _ outbound.RevokingChannel = (*Channel)(nil)
 
 // Prepare decides where the call goes, before any attempt opens.
 //
@@ -135,8 +136,19 @@ func (c *Channel) Prepare(ctx context.Context, intent outbound.Intent) outbound.
 		return outbound.NoContact("not_covered", "no phone provider covers the number")
 	}
 	if intent.GenerationBound {
-		// The integration is the generation's; it is not chosen again.
-		return outbound.Ready(contact.Value)
+		// The integration is the generation's; it is not chosen again. Its
+		// limits are read as it stands now, and a binding that can no longer
+		// place a call waits rather than spending the account's room on a
+		// request that would not go out.
+		bound, err := outbound.DecodeBoundContext(intent.BoundContext)
+		if err != nil {
+			return outbound.Impossible("bound_context_unreadable", err.Error())
+		}
+		cfg, err := c.config(bound, true)
+		if err != nil {
+			return outbound.NotNow("binding_unusable", err.Error())
+		}
+		return outbound.Ready(contact.Value).WithCapacity(capacityOf(all, cfg.AccountSID))
 	}
 
 	refused, err := c.directory.RefusedIntegrations(ctx, intent.ID)
@@ -153,7 +165,14 @@ func (c *Channel) Prepare(ctx context.Context, intent outbound.Intent) outbound.
 		IntegrationID: chosen.ID,
 		AccountScope:  chosen.Config.AccountSID,
 		FromNumber:    chosen.Config.FromNumber,
-	})
+	}).WithCapacity(capacityOf(all, chosen.Config.AccountSID))
+}
+
+// capacityOf is what an account allows: the lowest limits of the integrations
+// on it, the same reckoning the calls a person asks for use.
+func capacityOf(all []Integration, accountSID string) outbound.CallCapacity {
+	cps, concurrent := AccountLimits(all, accountSID)
+	return outbound.CallCapacity{AccountScope: accountSID, CPS: cps, MaxConcurrent: concurrent}
 }
 
 func withoutRefused(covering []Integration, refused []string) []Integration {
@@ -281,6 +300,28 @@ func (c *Channel) Poll(ctx context.Context, ref outbound.EffectRef) (outbound.Pr
 		Provider: "twilio", AccountScope: cfg.AccountSID, ProviderStatus: status,
 		OccurredAt: time.Now().UTC(), Summary: "asked: " + status,
 	}, nil
+}
+
+// Revocable says whether Twilio still takes a call back: queued or ringing,
+// or accepted with nothing heard since. An answered call is not affected by
+// a cancellation and is not asked about.
+func (c *Channel) Revocable(providerStatus string) bool {
+	switch providerStatus {
+	case "accepted", "queued", "initiated", "ringing":
+		return true
+	default:
+		return false
+	}
+}
+
+// Revoke takes back a call nobody needs any more, through the account it was
+// placed on - an integration switched off since still reaches it.
+func (c *Channel) Revoke(ctx context.Context, ref outbound.EffectRef) error {
+	cfg, err := c.config(ref.Context, false)
+	if err != nil {
+		return err
+	}
+	return c.caller.CancelCall(ctx, cfg, ref.ExternalRef)
 }
 
 // config is the configuration of the integration a call is bound to, read

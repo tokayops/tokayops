@@ -18,6 +18,7 @@ type Preparation struct {
 	outcome    PreparationOutcome
 	endpoint   string
 	context    BoundContext
+	capacity   *CallCapacity
 	errorClass string
 	summary    string
 }
@@ -63,6 +64,21 @@ func Ready(endpoint string) Preparation {
 // opens, and inside a generation the bound one wins.
 func ReadyWith(endpoint string, context BoundContext) Preparation {
 	return Preparation{outcome: PreparationReady, endpoint: endpoint, context: context}
+}
+
+// CallCapacity is what the account a call goes through allows: how many calls
+// a second, and how many at once. Read from the provider's configuration when
+// the attempt is prepared, and spent by the store before the request goes out.
+type CallCapacity struct {
+	AccountScope  string
+	CPS           int
+	MaxConcurrent int
+}
+
+// WithCapacity is a call that may go ahead once the account has room for it.
+func (p Preparation) WithCapacity(capacity CallCapacity) Preparation {
+	p.capacity = &capacity
+	return p
 }
 
 // Impossible is a refusal nothing will fix on its own: no integration, an
@@ -112,6 +128,7 @@ func (p Preparation) Request(intentID, leaseToken, workerID string) BeginAttempt
 		Preparation:   p.outcome,
 		BoundEndpoint: p.endpoint,
 		BoundContext:  p.context,
+		Capacity:      p.capacity,
 		ErrorClass:    p.errorClass,
 		Summary:       p.summary,
 	}

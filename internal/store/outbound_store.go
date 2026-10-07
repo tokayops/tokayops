@@ -1287,7 +1287,7 @@ const outboundIntentColumns = `
 	       provider_key_codec_version, payload, payload_digest, receipt, receipt_ref,
 	       COALESCE(expires_at <= now(), FALSE), created_at, updated_at,
 	       COALESCE(parent_intent_id, ''), awaits_intent_ids,
-	       obligation_withdrawn_at IS NOT NULL, COALESCE(bound_endpoint, '')`
+	       obligation_withdrawn_at IS NOT NULL, COALESCE(bound_endpoint, ''), bound_context`
 
 // scanIntent turns one row of outboundIntentColumns into a commitment, and is
 // the only place that mapping exists: two readers that disagreed about it would
@@ -1301,6 +1301,7 @@ func scanIntent(row interface{ Scan(...any) error }) (*outbound.Intent, bool, er
 		payload        []byte
 		coordinates    []byte
 		name           sql.NullString
+		bound          []byte
 		deadlinePassed bool
 	)
 	if err := row.Scan(
@@ -1316,8 +1317,11 @@ func scanIntent(row interface{ Scan(...any) error }) (*outbound.Intent, bool, er
 		&intent.ProviderKeyCodecVersion, &payload, &intent.PayloadDigest,
 		&coordinates, &name,
 		&deadlinePassed, &intent.CreatedAt, &intent.UpdatedAt, &intent.ParentID,
-		pq.Array(&intent.AwaitsIntentIDs), &intent.ObligationWithdrawn, &intent.BoundEndpoint); err != nil {
+		pq.Array(&intent.AwaitsIntentIDs), &intent.ObligationWithdrawn, &intent.BoundEndpoint, &bound); err != nil {
 		return nil, false, err
+	}
+	if len(bound) > 0 {
+		intent.BoundContext = json.RawMessage(bound)
 	}
 
 	intent.AlertGroupID = groupID.String
@@ -1676,6 +1680,11 @@ func timelineLine(kind outbound.TimelineKind) (string, model.TimelineEventType, 
 	case outbound.TimelineNoContact:
 		return "A notification had nobody to reach: no verified contact the provider can use",
 			model.TimelineEventNotificationFailed, true
+	case outbound.TimelineCoalesced:
+		// The person's phone rang, or may have, moments ago, and the slot
+		// covers this call with that one. It says when, not that it was heard.
+		return "Not called again: this person was called within the last few minutes",
+			model.TimelineEventNotificationSent, true
 	case outbound.TimelineNotPlaced:
 		return "The provider could not place the notification; trying again",
 			model.TimelineEventNotificationFailed, true

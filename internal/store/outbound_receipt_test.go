@@ -44,8 +44,15 @@ var callTranslators = map[string]outbound.EffectTranslator{"phone": callTranslat
 // an escalation step to the phone provider is.
 func admitCall(t *testing.T, s *Store) (agID, intentID string) {
 	t.Helper()
+	return admitCallTo(t, s, "U0001")
+}
+
+// admitCallTo is the same, to a person of the test's choosing: calls to one
+// person go through one slot, one at a time.
+func admitCallTo(t *testing.T, s *Store, person string) (agID, intentID string) {
+	t.Helper()
 	agID = outboundGroup(t, s)
-	call := dmCommitment("U0001")
+	call := dmCommitment(person)
 	call.Provider = keys.ProviderPhone
 	call.CompletionMode = keys.CompletionOnProviderReceipt
 	intentID = admitOne(t, s, agID, call)[0]
@@ -397,7 +404,7 @@ func TestEachWaitIsTakenOnce(t *testing.T) {
 	s := setupTestDB(t)
 	const calls = 6
 	for i := 0; i < calls; i++ {
-		_, intentID := admitCall(t, s)
+		_, intentID := admitCallTo(t, s, fmt.Sprintf("U%04d", i+1))
 		placeCall(t, s, intentID, callAccepted(fmt.Sprintf("CA%d", i)))
 	}
 	exec(t, s, `UPDATE outbound_intents SET receipt_timeout_at = now() - interval '1 second'

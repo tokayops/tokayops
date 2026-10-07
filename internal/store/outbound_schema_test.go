@@ -953,6 +953,8 @@ func TestOutboundIndexesAreDeclaredOnce(t *testing.T) {
 		"idx_outbound_effects_intent":            false,
 		"idx_outbound_provider_events_unmatched": false,
 		"idx_outbound_provider_events_attempt":   false,
+		"idx_outbound_intents_withdrawn_waits":   false,
+		"idx_outbound_intents_phone_waiting":     false,
 	}
 
 	rows, err := s.db.Query(`

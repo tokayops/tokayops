@@ -87,6 +87,8 @@ type SweepCounts struct {
 	// what the provider said about them, which go with the attempts.
 	Effects        int64
 	ProviderEvents int64
+	// Reservations is the account capacity calls took, long over.
+	Reservations int64
 }
 
 // Add is the running total of a pass.
@@ -98,6 +100,7 @@ func (c *SweepCounts) Add(other SweepCounts) {
 	c.Outbox += other.Outbox
 	c.Effects += other.Effects
 	c.ProviderEvents += other.ProviderEvents
+	c.Reservations += other.Reservations
 }
 
 // SweepResult is one chunk's answer: busy when another instance holds the
@@ -226,6 +229,7 @@ func countRetention(deleted SweepCounts) {
 		"event_outbox":                  deleted.Outbox,
 		"outbound_effects":              deleted.Effects,
 		"outbound_provider_events":      deleted.ProviderEvents,
+		"call_reservations":             deleted.Reservations,
 	} {
 		if n > 0 {
 			metrics.OutboundRetentionDeletedTotal.WithLabelValues(table).Add(float64(n))
@@ -239,5 +243,6 @@ func RetentionTables() []string {
 	return []string{
 		"outbound_intents", "outbound_attempts", "outbound_attempt_observations",
 		"outbound_intent_events", "event_outbox", "outbound_effects", "outbound_provider_events",
+		"call_reservations",
 	}
 }
