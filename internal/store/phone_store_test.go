@@ -45,6 +45,39 @@ func mustSetPhone(t *testing.T, s *Store, userID, value string) *model.PhoneCont
 	return c
 }
 
+// One query answers for the people who were asked about, and stays silent
+// about everyone else. A person with no row is absent, not an empty number.
+func TestPhoneContactsReadsTheAskedPeople(t *testing.T) {
+	s := setupTestDB(t)
+	ctx := context.Background()
+	seedUsers(t, s, "ada", "bea", "cy")
+	mustSetPhone(t, s, "ada", phoneA)
+	mustVerifyPhone(t, s, "ada", phoneA)
+	mustSetPhone(t, s, "bea", phoneB)
+
+	got, err := s.PhoneContacts(ctx, []string{"ada", "bea", "cy"})
+	if err != nil {
+		t.Fatalf("PhoneContacts: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("contacts = %d, want ada and bea", len(got))
+	}
+	if !got["ada"].Verified() || got["ada"].Value != phoneA {
+		t.Fatalf("ada = %+v", got["ada"])
+	}
+	if got["bea"].Verified() || got["bea"].Value != phoneB {
+		t.Fatalf("bea = %+v", got["bea"])
+	}
+	if _, ok := got["cy"]; ok {
+		t.Fatal("cy has no number and was returned")
+	}
+
+	empty, err := s.PhoneContacts(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty ask = %v, %v", empty, err)
+	}
+}
+
 func mustVerifyPhone(t *testing.T, s *Store, userID, number string) {
 	t.Helper()
 	ctx := context.Background()

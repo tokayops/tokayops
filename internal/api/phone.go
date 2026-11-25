@@ -25,6 +25,10 @@ import (
 // PhoneStore is what the phone routes need from persistence.
 type PhoneStore interface {
 	GetPhoneContact(ctx context.Context, userID string) (*model.PhoneContact, error)
+	// PhoneContacts reads many people's phones in one query. An id with no
+	// row is absent. The numbers stay in this process: the reachability
+	// answer names a reason, not a number.
+	PhoneContacts(ctx context.Context, userIDs []string) (map[string]*model.PhoneContact, error)
 	SetPhoneContact(ctx context.Context, userID, value string) (*model.PhoneContact, error)
 	DeletePhoneContact(ctx context.Context, userID string) error
 	PinPhoneIntegration(ctx context.Context, userID, number, integrationID string) error

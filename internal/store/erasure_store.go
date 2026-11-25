@@ -306,7 +306,7 @@ func (t *erasureTx) CancelLiveOutboundIntentsForUser(ctx context.Context, userID
 	withdrawn, err := t.withdrawOutbound(ctx, `
 		UPDATE outbound_intents
 		SET status = 'canceled', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()
 		WHERE target_kind = 'user' AND target_ref = $1
 		  AND NOT receipt_recorded AND status IN ('pending', 'manual_review')
 		RETURNING id, delivery_family`, userID, "canceled",

@@ -86,7 +86,7 @@ func (h *Handler) Prepare(ctx context.Context, intent outbound.Intent) outbound.
 		written, mayBeChanged = payload.Target, true
 
 	case keys.KindHandoff:
-		payload, err := keys.DecodeHandoffPayloadV1(intent.PayloadSchemaVersion, intent.Payload)
+		payload, err := keys.DecodeHandoffPayload(intent.PayloadSchemaVersion, intent.Payload)
 		if err != nil {
 			return outbound.Impossible("payload_unreadable", err.Error())
 		}
@@ -415,7 +415,7 @@ func (h *Handler) ClassifyResponse(call outbound.Call, res outbound.Result) (out
 func (h *Handler) write(call outbound.Call) ([]slackapi.MsgOption, string, outbound.Result, error) {
 	switch call.KeyKind {
 	case keys.KindHandoff:
-		payload, err := keys.DecodeHandoffPayloadV1(call.PayloadSchemaVersion, call.Payload)
+		payload, err := keys.DecodeHandoffPayload(call.PayloadSchemaVersion, call.Payload)
 		if err != nil {
 			return nil, "", outbound.Result{
 				Evidence: outbound.DefinitelyNotSent,

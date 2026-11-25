@@ -232,6 +232,56 @@ groups:
           summary: "{{ $value }} alert cards are behind the alert they show"
           description: "The desired state of a card was raised and no attempt has applied it for ten minutes. Check the notification worker and the provider."
 
+      # ---- calls (durable, except the revocation counter) ----
+      #
+      # coalesced and no_contact stay on outbound_intents_by_status. They have
+      # no alert of their own.
+
+      # The gauge already counts only calls whose receipt_deadline is more
+      # than five minutes past. created_at and updated_at are not that anchor:
+      # the deadline is written once, when the wait starts, and a poll does
+      # not move it. for is how long that count has to stay above zero.
+      - alert: CallReceiptStuck
+        expr: outbound_call_receipt_overdue > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} calls are past their receipt deadline"
+          description: "A phone call was accepted and its receipt_deadline is more than five minutes ago. Polls do not move that deadline. Check the phone worker and the provider."
+
+      # The gauge already excludes a fresh unmatched event. for is how long
+      # such an event has to keep failing to find its attempt.
+      - alert: CallEventsUnmatched
+        expr: outbound_call_events_unmatched > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} provider events have been unmatched for over 15 minutes"
+          description: "An event arrived and no attempt has claimed it. A fresh unmatched event can still find its attempt; one this old will not."
+
+      # The age of the oldest pending phone call waiting for account capacity.
+      # Warning: the limit is Twilio's. Exactly two minutes does not fire.
+      - alert: CallCapacityWaiting
+        expr: outbound_call_capacity_wait_seconds > 120
+        labels:
+          severity: warning
+        annotations:
+          summary: "A call has waited {{ $value | humanizeDuration }} for account capacity"
+          description: "The account is at the number of concurrent calls Twilio allows. The waiting call is placed when one of those calls ends."
+
+      # Process counter, best effort. A restart loses what has not been
+      # scraped. A request the provider accepted is not counted, so a
+      # successful revocation stays silent.
+      - alert: CallRevokeFailing
+        expr: increase(outbound_call_revoke_failures_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A request to take a call back failed in the last 15 minutes"
+          description: "The provider refused the cancellation or did not answer it. A request it accepted is not counted. The process log names the call."
+
   # The service-level report: p95 and p99 of paging latency over the last 30
   # days, by family. A report, not an alert - a 30-day window notices a
   # degradation a week late. Meaningful only when Prometheus keeps 30 days.

@@ -76,6 +76,25 @@ var (
 		"Admission claims that were accepted and promised nobody, by family, counted from the durable rows. Monotonic across restarts.",
 		[]string{"family"}, nil,
 	)
+	// The three call gauges are durable: each scrape reads them from the
+	// database, and each is emitted at zero when nothing matches, so a wait
+	// that has ended stops ringing. They are not the age of the oldest pending
+	// commitment, which is deliberately not exported.
+	outboundCallReceiptOverdueDesc = prometheus.NewDesc(
+		"outbound_call_receipt_overdue",
+		"Phone calls in awaiting_receipt whose receipt_deadline is more than five minutes in the past. The deadline is written once, when the wait starts, and a poll does not move it.",
+		nil, nil,
+	)
+	outboundCallEventsUnmatchedDesc = prometheus.NewDesc(
+		"outbound_call_events_unmatched",
+		"Provider events still unmatched more than fifteen minutes after they arrived. A fresh unmatched event is not counted.",
+		nil, nil,
+	)
+	outboundCallCapacityWaitDesc = prometheus.NewDesc(
+		"outbound_call_capacity_wait_seconds",
+		"How long the oldest pending phone call has been waiting for account capacity, from capacity_wait_since. Zero when nobody is waiting.",
+		nil, nil,
+	)
 )
 
 // snapshotTimeout bounds one scrape's walk over the database.
@@ -107,6 +126,9 @@ func (c *BusinessCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- outboundCardsBehindDesc
 	ch <- outboundCardStalenessDesc
 	ch <- outboundNoTargetsAdmissionsDesc
+	ch <- outboundCallReceiptOverdueDesc
+	ch <- outboundCallEventsUnmatchedDesc
+	ch <- outboundCallCapacityWaitDesc
 }
 
 // Collect reports the snapshot, or nothing at all.
@@ -196,6 +218,19 @@ func (c *BusinessCollector) Collect(ch chan<- prometheus.Metric) {
 			float64(n.Count), n.Family,
 		)
 	}
+
+	ch <- prometheus.MustNewConstMetric(
+		outboundCallReceiptOverdueDesc, prometheus.GaugeValue,
+		float64(snap.OutboundCallReceiptOverdue),
+	)
+	ch <- prometheus.MustNewConstMetric(
+		outboundCallEventsUnmatchedDesc, prometheus.GaugeValue,
+		float64(snap.OutboundCallEventsUnmatched),
+	)
+	ch <- prometheus.MustNewConstMetric(
+		outboundCallCapacityWaitDesc, prometheus.GaugeValue,
+		snap.OutboundCallCapacityWaitSeconds,
+	)
 }
 
 // metricsSource is the store as this collector needs it: one snapshot of the

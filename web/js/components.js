@@ -812,11 +812,17 @@ const Components = {
             const journal = window.Permissions && Permissions.isAdmin()
                 ? `<button type="button" class="btn-link journal-link" data-delivery-id="${escapeAttr(meta.intent_id)}">journal</button>`
                 : '';
+            // The call that covered this one, copied onto the row when it was
+            // written. Not read out of the sentence.
+            const covered = meta.covered_by_intent_id && window.Permissions && Permissions.isAdmin()
+                ? `<button type="button" class="btn-link journal-link" data-delivery-id="${escapeAttr(meta.covered_by_intent_id)}" data-covered-by="1">covered by</button>`
+                : '';
             notificationDetails = `
                 <div class="timeline-notification-details timeline-delivery" data-delivery-id="${escapeAttr(meta.intent_id)}">
                     ${target}
                     <span class="timeline-delivery-provider">via ${escapeHtml(meta.provider || '')}</span>
                     ${journal}
+                    ${covered}
                 </div>`;
         } else if (event.type === 'notification_sent' && event.metadata) {
             if (meta.step_type === 'dm' && (meta.user_name || meta.recipient_id)) {
@@ -1706,9 +1712,11 @@ const Components = {
                         </button>
                     </div>
                     
+                    <div id="policy-call-warnings" class="policy-builder-alert policy-call-warnings" hidden></div>
                     <div id="policy-steps-list" class="policy-steps-list" style="display:flex;flex-direction:column;gap:16px;background:rgba(0,0,0,0.2);border-radius:8px;padding:16px;">
                         ${steps.map((step, i) => Components.policyStepRow(step, i, users, teams, policy?.team_id || '', '', State.providers || [])).join('')}
                     </div>
+                    <div id="policy-call-reach" class="call-reach-line" hidden></div>
                 </div>
 
                 <div class="form-group" style="margin-top:24px;">

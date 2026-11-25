@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// The metrics snapshot runs ten statements, and the scrape's deadline has to
-// reach every one of them. A deadline that only the first statement honours is
+// The metrics snapshot runs one statement per snapshotSteps entry, and the
+// scrape's deadline has to reach every one of them. A deadline that only the first statement honours is
 // a database holding the connection pool in the name of observability: the
 // scrape Prometheus gave up on keeps running, the next scrape starts another,
 // and API and workers queue behind them.

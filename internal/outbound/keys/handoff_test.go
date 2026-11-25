@@ -754,7 +754,10 @@ func TestThisBuildKnowsWhichPayloadSchemasItHas(t *testing.T) {
 		{KindEscalation, 1, true},
 		{KindEscalationReplay, 1, true},
 		{KindHandoff, 1, true},
-		{KindHandoff, 2, false},
+		// Version 2 is the call fact this build writes and both channels draw.
+		// Version 3 is a newer build's row, and the answer is to leave it.
+		{KindHandoff, 2, true},
+		{KindHandoff, 3, false},
 		// Version 2 is what the admission writes and the channels execute;
 		// version 1 rows live as long as their cards do.
 		{KindEscalation, 2, true},
@@ -765,5 +768,159 @@ func TestThisBuildKnowsWhichPayloadSchemasItHas(t *testing.T) {
 		if got := KnowsPayloadSchema(tc.kind, tc.version); got != tc.known {
 			t.Errorf("%s schema %d: known=%v, want %v", tc.kind, tc.version, got, tc.known)
 		}
+	}
+}
+
+// announcedWithReason admits the sample shift with one call fact on Alice.
+func announcedWithReason(t *testing.T, reason string) Admission {
+	t.Helper()
+	batch := sampleBatch(sampleRecipient("slack", "u-alice"))
+	batch.CallReach = map[string]string{"u-alice": reason}
+	admission, err := batch.Admit()
+	if err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	return admission
+}
+
+// TestACallReasonIsPartOfThePayloadDigest. The reason is in the canonical
+// material, so two announcements that differ only by it are not one payload,
+// and two spellings of one reason are.
+func TestACallReasonIsPartOfThePayloadDigest(t *testing.T) {
+	raw := func(reason string) []byte {
+		t.Helper()
+		payload := HandoffPayloadV2{HandoffPayloadV1: samplePayload("u-alice"), CallReason: reason}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		return encoded
+	}
+	digest := func(body []byte) string {
+		t.Helper()
+		got, err := PayloadDigest(KindHandoff, 2, body)
+		if err != nil {
+			t.Fatalf("digest: %v", err)
+		}
+		return hex.EncodeToString(got)
+	}
+
+	none := digest(raw(""))
+	missing := digest(raw(CallReasonNoNumber))
+	unconfirmed := digest(raw(CallReasonUnverified))
+	uncovered := digest(raw(CallReasonNotCovered))
+	if none == missing || missing == unconfirmed || unconfirmed == uncovered || none == uncovered {
+		t.Fatalf("reasons collapsed: empty %s, no number %s, unverified %s, uncovered %s",
+			none, missing, unconfirmed, uncovered)
+	}
+
+	// The same value with the reason written first. Canonical material does
+	// not depend on the order the stored JSON happened to use.
+	reordered := []byte(`{"call_reason":"no_number","kind":"handoff","team_name":"Backend",` +
+		`"schedule_id":"sched-1","timezone":"UTC","grid_slot_start":"2026-05-04T11:00:00Z",` +
+		`"assignment_start":"2026-05-04T11:00:00Z","assignment_end":"2026-05-04T19:00:00Z",` +
+		`"target":{"ref":"u-alice","kind":"user"}}`)
+	if digest(reordered) != missing {
+		t.Fatal("two spellings of one reason digested differently")
+	}
+}
+
+// TestAnUnknownCallReasonIsRefused. A reason this build has no sentence for
+// is not stored, and a stored one is not read back as a blank.
+func TestAnUnknownCallReasonIsRefused(t *testing.T) {
+	batch := sampleBatch(sampleRecipient("slack", "u-alice"))
+	batch.CallReach = map[string]string{"u-alice": "dnd"}
+	if _, err := batch.Admit(); err == nil {
+		t.Fatal("an announcement with a call reason this build does not know was admitted")
+	}
+
+	raw := []byte(`{"kind":"handoff","team_name":"Backend","schedule_id":"sched-1",` +
+		`"timezone":"UTC","grid_slot_start":"2026-05-04T11:00:00Z",` +
+		`"assignment_start":"2026-05-04T11:00:00Z","assignment_end":"2026-05-04T19:00:00Z",` +
+		`"target":{"kind":"user","ref":"u-alice"},"call_reason":"dnd"}`)
+	if _, err := DecodeHandoffPayloadV2(2, raw); err == nil {
+		t.Fatal("a stored announcement with an unknown call reason was read back")
+	}
+	if _, err := PayloadDigest(KindHandoff, 2, raw); err == nil {
+		t.Fatal("an unknown call reason canonicalised")
+	}
+}
+
+// TestAMissingCallFactIsNotAnEmptyOne. An empty reason says calls will reach
+// the person. A batch that claimed to have looked and then omitted them has
+// not earned that sentence.
+func TestAMissingCallFactIsNotAnEmptyOne(t *testing.T) {
+	batch := sampleBatch(sampleRecipient("slack", "u-alice"))
+	batch.CallReach = map[string]string{}
+	if _, err := batch.Admit(); err == nil {
+		t.Fatal("an announcement was admitted with no call fact for its recipient")
+	}
+}
+
+// TestTheSameShiftWithAnotherCallReasonIsAnotherFingerprint. The business key
+// does not move: it is still the occurrence, the provider and the person. The
+// fingerprint does, because the reason is part of what was promised.
+func TestTheSameShiftWithAnotherCallReasonIsAnotherFingerprint(t *testing.T) {
+	reachable := announcedWithReason(t, "")
+	unreachable := announcedWithReason(t, CallReasonNoNumber)
+	if bytes.Equal(reachable.Fingerprint, unreachable.Fingerprint) {
+		t.Fatal("two call facts produced one fingerprint")
+	}
+	if reachable.Commitments[0].IdempotencyKey != unreachable.Commitments[0].IdempotencyKey {
+		t.Fatal("the call fact moved the commitment key")
+	}
+	if reachable.Commitments[0].PayloadSchemaVersion != 2 {
+		t.Fatalf("the announcement was admitted at schema %d",
+			reachable.Commitments[0].PayloadSchemaVersion)
+	}
+	payload, ok := reachable.Commitments[0].Payload.(HandoffPayloadV2)
+	if !ok {
+		t.Fatalf("the announcement carries a %T", reachable.Commitments[0].Payload)
+	}
+	if payload.CallReason != "" {
+		t.Fatalf("the call fact is %q", payload.CallReason)
+	}
+}
+
+// TestVersionOneOfAHandoffPayloadDoesNotReadVersionTwo. The schema 1 reader
+// is how a build that has not learned the call fact leaves a schema 2 row
+// alone. Reading it as schema 1 and dropping the reason would send the
+// announcement without the line the newer build admitted.
+func TestVersionOneOfAHandoffPayloadDoesNotReadVersionTwo(t *testing.T) {
+	raw, err := json.Marshal(HandoffPayloadV2{
+		HandoffPayloadV1: samplePayload("u-alice"),
+		CallReason:       CallReasonUnverified,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := DecodeHandoffPayloadV1(2, raw); err == nil {
+		t.Fatal("the schema 1 reader accepted a schema 2 announcement")
+	}
+	if _, err := DecodeHandoffPayloadV1(1, raw); err == nil {
+		t.Fatal("the schema 1 reader accepted a schema 2 body")
+	}
+
+	read, err := DecodeHandoffPayload(2, raw)
+	if err != nil {
+		t.Fatalf("read schema 2: %v", err)
+	}
+	if read.CallReason != CallReasonUnverified {
+		t.Fatalf("the call fact came back as %q", read.CallReason)
+	}
+
+	older, err := json.Marshal(samplePayload("u-alice"))
+	if err != nil {
+		t.Fatalf("encode schema 1: %v", err)
+	}
+	drawn, err := DecodeHandoffPayload(1, older)
+	if err != nil {
+		t.Fatalf("read schema 1: %v", err)
+	}
+	if drawn.CallReason != "" {
+		t.Fatalf("a schema 1 announcement gained a call fact %q", drawn.CallReason)
+	}
+	if CallUnreachableSentence(drawn.CallReason) != "" {
+		t.Fatal("an empty call fact adds a line")
 	}
 }

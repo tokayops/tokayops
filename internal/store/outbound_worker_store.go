@@ -38,7 +38,7 @@ func (s *Store) ExpireDueIntents(ctx context.Context, family string, limit int) 
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE outbound_intents
 		SET status = 'expired', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()
 		WHERE id IN (
 			SELECT id FROM outbound_intents
 			WHERE delivery_family = $1 AND status = 'pending' AND expires_at <= now()
@@ -75,7 +75,7 @@ func (s *Store) ExpireDueIntents(ctx context.Context, family string, limit int) 
 		// Set-based, so the machine cannot be asked per row - but the alert
 		// still hears exactly what T20 says it hears.
 		if e.AlertGroupID != "" {
-			message, eventType, ok := timelineLine(outbound.TimelineExpired)
+			message, eventType, ok := timelineLine(outbound.TimelineExpired, "")
 			if !ok {
 				return nil, outboundContractf("an expiry has no wording for the alert")
 			}
@@ -605,6 +605,10 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		case gate.slot == slotWindow:
 			req.Preparation = outbound.PreparationCoalesced
 			req.ErrorClass = "coalesced"
+			// The covering id travels with the transition. The summary names
+			// it too, for a person reading the attempt, and is not where the
+			// timeline reads it back from.
+			req.CoveredByIntentID = gate.owner
 			req.Summary = fmt.Sprintf("the person was called within the last %s, for commitment %s",
 				outbound.PhoneSlotWindow, gate.owner)
 		case gate.refused != nil:
@@ -614,7 +618,10 @@ func (s *Store) BeginAttempt(ctx context.Context,
 			wait = min(gate.refused.RetryAfter, outbound.PhoneCapacityRecheck)
 		}
 		if req.Preparation == outbound.PreparationReady && (gate.slot == slotBusy || gate.refused != nil) {
-			if err := waitForCallTx(ctx, tx, req.IntentID, wait); err != nil {
+			// A held slot ends a capacity wait. Only the account being full
+			// starts one, and a repeat of that refusal leaves the start where
+			// it is.
+			if err := waitForCallTx(ctx, tx, req.IntentID, wait, gate.slot != slotBusy && gate.refused != nil); err != nil {
 				return outbound.BeginAttemptResult{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -838,6 +845,7 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		UPDATE outbound_intents
 		SET status = 'sending', current_attempt_id = $2,
 		    attempts_in_generation = attempts_in_generation + 1,
+		    capacity_wait_since = NULL,
 		    updated_at = now()
 		WHERE id = $1`, req.IntentID, attemptID); err != nil {
 		return outbound.BeginAttemptResult{}, fmt.Errorf("mark the commitment as sending: %w", err)
@@ -1090,6 +1098,10 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return outbound.BeginAttemptResult{}, err
 	}
+	// Stamped here, from the owner the gate read in this transaction, so the
+	// timeline row and the commitment move together. A later owner of the
+	// slot is somebody else's call.
+	transition.CoveredByIntentID = req.CoveredByIntentID
 
 	attemptNo, err := nextAttemptNoTx(ctx, tx, req.IntentID)
 	if err != nil {
@@ -1133,6 +1145,17 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 		Reason:     req.ErrorClass,
 	}); err != nil {
 		return outbound.BeginAttemptResult{}, err
+	}
+	// A transient refusal stays pending, so leaving pending does not clear
+	// the capacity wait. The refusal is a different reason for waiting, and
+	// the next time the account is full the clock starts again. A permanent
+	// refusal and a covered call leave pending, and that transition clears it.
+	if req.Preparation == outbound.PreparationTransient {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbound_intents SET capacity_wait_since = NULL
+			WHERE id = $1 AND capacity_wait_since IS NOT NULL`, req.IntentID); err != nil {
+			return outbound.BeginAttemptResult{}, fmt.Errorf("end the capacity wait of %s: %w", req.IntentID, err)
+		}
 	}
 	withdrawn := 0
 	if stop != nil && transition.To == outbound.StatusPermanentFailed {

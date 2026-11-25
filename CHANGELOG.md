@@ -16,6 +16,32 @@ Each release converts to the Apache License 2.0 two years after it ships, per
   listing, creating or revoking API tokens answered an API token with 403 and
   then did what was asked anyway. The refusal now stops the request.
 
+### Upgrade notes
+
+- **Startup adds the phone tables, the tables a call waits in, the call slot,
+  and `outbound_intents.capacity_wait_since`.** The tables are
+  `user_contacts`, `phone_dnd_checks`, `phone_calls_log`, `call_capacity`,
+  `call_reservations`, `call_slots`, `outbound_effects` and
+  `outbound_provider_events`. There is no manual SQL. Take a database snapshot
+  before the upgrade. Downgrading is not supported; restore that snapshot.
+- **Slack stays one outbound integration per install. Twilio may be several,**
+  each with its own sender number and its own coverage. Every start drops and
+  rebuilds `idx_integrations_type_outbound`: one outbound integration per type,
+  except `generic_webhook` and `twilio`. An instance still on 0.3.0 rebuilds
+  that index without the Twilio exception and refuses to start once two Twilio
+  rows exist. Stop every instance that is still on 0.3.0 before a second
+  Twilio integration is created.
+- **An existing escalation policy does not start calling by itself.** A call
+  is placed when the policy has a Phone Call step and a Twilio integration
+  exists.
+
+### Added
+
+- **Phone calls through Twilio.** A Phone Call step rings a verified number.
+  A rate above one call per second needs an approved Twilio Business Profile,
+  call outcomes need a public `TOKAY_SELF_URL`, and each person connects their
+  phone from the profile. See the README.
+
 ## [0.3.0] - 2026-09-25
 
 Converts to Apache-2.0 on 2028-09-25.

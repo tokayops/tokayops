@@ -7,6 +7,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	dto "github.com/prometheus/client_model/go"
+	"github.com/tokayops/tokayops/internal/metrics"
 )
 
 // revokingChannel can take back what it made. Its poll can be told to hang
@@ -115,9 +118,13 @@ func TestOnlyARevocableCallIsTakenBackAndARefusalIsNotKept(t *testing.T) {
 			{IntentID: "i2", AttemptID: "a2", ExternalRef: "CA-ringing", Provider: "phone", ProviderStatus: "ringing"},
 		}}
 	w := newRevocationWorker(t, channel, store)
+	before := revokeFailures(t)
 	w.revocationPass(context.Background())
 	if len(channel.revoked) != 1 || <-channel.revoked != "CA-ringing" {
 		t.Fatal("an answered call was taken back, or a ringing one was not")
+	}
+	if got := revokeFailures(t); got != before {
+		t.Fatalf("a revocation the provider accepted counted as a failure: %v to %v", before, got)
 	}
 
 	channel.refuse = true
@@ -127,6 +134,18 @@ func TestOnlyARevocableCallIsTakenBackAndARefusalIsNotKept(t *testing.T) {
 	if len(store.kept) != 1 || strings.Contains(strings.Join(store.kept, ","), "CA-3") {
 		t.Fatalf("kept %v; a refused revocation was kept as done", store.kept)
 	}
+	if got := revokeFailures(t); got != before+1 {
+		t.Fatalf("a refused revocation counted %v, want 1", got-before)
+	}
+}
+
+func revokeFailures(t *testing.T) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := metrics.OutboundCallRevokeFailuresTotal.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }
 
 // A channel that takes back what it made needs a store that can say what.

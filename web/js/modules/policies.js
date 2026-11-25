@@ -7,9 +7,14 @@ import { State } from '/js/core/state.js';
 import { Elements, showToast, escapeHtml } from '/js/core/utils.js';
 import { ViewManager } from '/js/core/viewManager.js';
 import { Permissions } from '/js/modules/permissions.js';
+import { applyCallWarnings, fillCallReach, policyCallPeople } from '/js/core/policy-warnings.js';
 
 // Current policy scope tab: 'team' | 'global'
 let currentPolicyScope = 'team';
+
+// L1 membership of the team whose schedule a call step can target.
+// Not whoever is on duty: a step into the schedule rings this roster.
+let policyL1UserIds = [];
 
 /**
  * Load policies from API
@@ -202,6 +207,7 @@ export async function openPolicyEditor(policyId = null) {
         initStepsSortable();
         // Use single binding call
         bindPolicyEditorEvents();
+        refreshPolicyWarnings();
 
     } catch (error) {
         showToast('Failed to open policy editor: ' + error.message, 'error');
@@ -219,10 +225,12 @@ export async function openPolicyEditor(policyId = null) {
 async function loadTeamSchedule(teamId) {
     let scheduleId = null;
     let label = null;
+    policyL1UserIds = [];
 
     try {
         const config = await API.schedules.getConfig(teamId);
         scheduleId = config?.schedule_id || null;
+        policyL1UserIds = (config?.config?.l1?.groups || []).flatMap(g => g.user_ids || []);
         if (config?.deleted_at) {
             label = 'Schedule inactive (deleted)';
         }
@@ -301,6 +309,7 @@ function initStepsSortable() {
                     row.dataset.stepIndex = index;
                     row.querySelector('.step-index-label').textContent = `Step ${index + 1}`;
                 });
+                refreshPolicyWarnings();
             }
         });
     }
@@ -331,9 +340,13 @@ async function handleTeamChange(e) {
         // State.currentScheduleId, which is now null, and replace an honest
         // "could not load" with "no schedule configured" - a claim about the
         // team rather than about the request.
-        if (await loadTeamSchedule(teamId) === 'failed') return;
+        if (await loadTeamSchedule(teamId) === 'failed') {
+            refreshPolicyWarnings();
+            return;
+        }
     } else {
         State.currentScheduleId = null;
+        policyL1UserIds = [];
     }
 
     // Update all existing schedule selectors
@@ -344,6 +357,7 @@ async function handleTeamChange(e) {
             updateTargetSelector(targetContainer, 'schedule');
         }
     });
+    refreshPolicyWarnings();
 }
 
 /**
@@ -416,6 +430,7 @@ function bindPolicyEditorEvents() {
                 if (row) {
                     row.remove();
                     reindexSteps();
+                    refreshPolicyWarnings();
                 }
                 return;
             }
@@ -452,6 +467,7 @@ function bindPolicyEditorEvents() {
                     `;
                     updateTargetSelector(targetContainer, 'user');
                 }
+                refreshPolicyWarnings();
                 return;
             }
 
@@ -460,13 +476,22 @@ function bindPolicyEditorEvents() {
                 const targetType = target.value;
                 const targetContainer = row.querySelector('.target-selector-container');
                 updateTargetSelector(targetContainer, targetType);
+                refreshPolicyWarnings();
                 return;
+            }
+
+            if (target.classList.contains('delay-input') || target.classList.contains('target-id-input')) {
+                refreshPolicyWarnings();
             }
         });
 
         // User Search Input Delegation
         stepsList.addEventListener('input', (e) => {
             const input = e.target;
+            if (input.classList.contains('delay-input')) {
+                refreshPolicyWarnings();
+                return;
+            }
             if (input.hasAttribute('list') && input.closest('.target-selector-container')) {
                 const val = input.value;
                 const container = input.closest('.target-selector-container');
@@ -480,9 +505,31 @@ function bindPolicyEditorEvents() {
                 } else if (!val) {
                     hiddenInput.value = '';
                 }
+                refreshPolicyWarnings();
             }
         });
     }
+}
+
+/**
+ * Show call-step warnings and how many of the named people will not take
+ * a call. Neither one blocks the save.
+ */
+let policyReachTimer = 0;
+
+function refreshPolicyWarnings() {
+    const box = document.getElementById('policy-call-warnings');
+    const steps = collectStepsData();
+    if (box) applyCallWarnings(box, steps);
+    const reach = document.getElementById('policy-call-reach');
+    if (!reach) return;
+    // The warning is local. The count is a request, and a delay field
+    // fires one of these on every key.
+    window.clearTimeout(policyReachTimer);
+    policyReachTimer = window.setTimeout(() => {
+        fillCallReach(reach, policyCallPeople(collectStepsData(), policyL1UserIds),
+            (userIds) => API.calls.reachability(userIds));
+    }, 200);
 }
 
 /**
@@ -565,6 +612,7 @@ function addNewStep() {
     stepsList.insertAdjacentHTML('beforeend', stepHtml);
 
     if (window.lucide) lucide.createIcons();
+    refreshPolicyWarnings();
 }
 
 /**
@@ -792,6 +840,7 @@ function closePolicyEditor() {
         document.body.style.overflow = '';
     }
     State.editingPolicy = null;
+    policyL1UserIds = [];
 }
 
 /**

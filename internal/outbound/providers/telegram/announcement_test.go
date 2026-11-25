@@ -16,20 +16,20 @@ import (
 // A shift change as Telegram writes it. The same facts as the Slack
 // announcement, in the syntax Telegram actually renders.
 
-func announcementPayload(t *testing.T, kind keys.HandoffKind, team string) keys.HandoffPayloadV1 {
+func announcementPayload(t *testing.T, kind keys.HandoffKind, team string) keys.HandoffPayloadV2 {
 	t.Helper()
-	return keys.HandoffPayloadV1{
+	return keys.HandoffPayloadV2{HandoffPayloadV1: keys.HandoffPayloadV1{
 		Kind: kind, TeamName: team, ScheduleID: "sched-1", Timezone: "Asia/Bangkok",
 		GridSlotStart:   time.Date(2026, 5, 4, 4, 0, 0, 0, time.UTC), // 11:00 local
 		AssignmentStart: time.Date(2026, 5, 4, 7, 0, 0, 0, time.UTC), // 14:00 local
 		AssignmentEnd:   time.Date(2026, 5, 5, 4, 0, 0, 0, time.UTC), // 11:00 next day
 		Target:          keys.Target{Kind: keys.TargetUser, Ref: "u-alice"},
-	}
+	}}
 }
 
 // announcementCall is the call the worker makes for a shift change: no frozen
 // state at all, and everything the message says inside the payload.
-func announcementCall(t *testing.T, payload keys.HandoffPayloadV1) outbound.Call {
+func announcementCall(t *testing.T, payload keys.HandoffPayloadV2) outbound.Call {
 	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -249,7 +249,7 @@ func TestAnAnnouncementNobodyCanReadStopsBeforeTheNetwork(t *testing.T) {
 
 // announcementIntent is the commitment as Prepare sees it: a handover, aimed at
 // a person, with the announcement in its payload.
-func announcementIntent(t *testing.T, payload keys.HandoffPayloadV1, ref string) outbound.Intent {
+func announcementIntent(t *testing.T, payload keys.HandoffPayloadV2, ref string) outbound.Intent {
 	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -301,6 +301,69 @@ func TestAnAnnouncementWrittenForSomebodyElseIsRefused(t *testing.T) {
 	if prepared.Outcome() != outbound.PreparationPermanent {
 		t.Fatalf("an announcement written for somebody else was %s", prepared.Outcome())
 	}
+}
+
+// TestACallReasonIsOneSentence. The three reasons are three lines, the same
+// words Slack writes, and an empty reason, including a schema 1 announcement,
+// adds none of them.
+func TestACallReasonIsOneSentence(t *testing.T) {
+	sentences := map[string]string{
+		keys.CallReasonNoNumber:   "A phone number is not on your profile, so calls will not reach you.",
+		keys.CallReasonUnverified: "Your phone number is not confirmed, so calls will not reach you.",
+		keys.CallReasonNotCovered: "No call integration covers your number, so calls will not reach you.",
+	}
+	for reason, sentence := range sentences {
+		t.Run(reason, func(t *testing.T) {
+			api := newBotAPI(t)
+			payload := announcementPayload(t, keys.HandoffShiftChange, "Backend")
+			payload.CallReason = reason
+			if _, err := handlerFor(api).ExecuteAttempt(context.Background(),
+				announcementCall(t, payload)); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			text, _ := api.calls[0]["text"].(string)
+			if !strings.Contains(text, sentence) {
+				t.Fatalf("the message is missing %q:\n%s", sentence, text)
+			}
+			if sentence != keys.CallUnreachableSentence(reason) {
+				t.Fatalf("the line drifted from the shared sentence")
+			}
+		})
+	}
+
+	t.Run("no reason", func(t *testing.T) {
+		api := newBotAPI(t)
+		if _, err := handlerFor(api).ExecuteAttempt(context.Background(),
+			announcementCall(t, announcementPayload(t, keys.HandoffShiftChange, "Backend"))); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		text, _ := api.calls[0]["text"].(string)
+		if strings.Contains(text, "calls will not reach you") {
+			t.Fatalf("an empty call fact added a line:\n%s", text)
+		}
+	})
+
+	t.Run("a schema 1 announcement", func(t *testing.T) {
+		api := newBotAPI(t)
+		payload := announcementPayload(t, keys.HandoffShiftChange, "Backend")
+		call := announcementCall(t, payload)
+		raw, err := json.Marshal(payload.HandoffPayloadV1)
+		if err != nil {
+			t.Fatalf("encode schema 1: %v", err)
+		}
+		call.Payload = raw
+		call.PayloadSchemaVersion = 1
+		if _, err := handlerFor(api).ExecuteAttempt(context.Background(), call); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		text, _ := api.calls[0]["text"].(string)
+		if strings.Contains(text, "calls will not reach you") {
+			t.Fatalf("a schema 1 announcement gained a line:\n%s", text)
+		}
+		if !strings.Contains(text, "You are now on-call for team <b>Backend</b>.") {
+			t.Fatalf("the schema 1 announcement was not the old message:\n%s", text)
+		}
+	})
 }
 
 // looseAmpersand answers with the first ampersand that does not begin one of

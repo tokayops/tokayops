@@ -214,6 +214,13 @@ type Transition struct {
 	To      Status
 	Effects Effects
 	Row     string
+
+	// CoveredByIntentID is the commitment whose call covers this one. The
+	// store sets it when a call ends as coalesced, from the slot's owner at
+	// that moment, and the timeline row copies it. Empty for every other
+	// transition. The machine does not decide it: the owner is a fact of the
+	// slot, and reading it back later would name whoever holds the slot then.
+	CoveredByIntentID string
 }
 
 // Decide answers what one commitment does next.

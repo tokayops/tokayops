@@ -62,7 +62,7 @@ func cancelIntentsAtTx(ctx context.Context, tx *sql.Tx, alertGroupID, reason str
 	notSent, err := cancelRowsTx(ctx, tx, `
 		UPDATE outbound_intents
 		SET status = 'canceled', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()
 		WHERE alert_group_id = $1 AND NOT receipt_recorded AND status = 'pending'
 		`+notFollowingASentCard+`
 		RETURNING id, parent_intent_id IS NOT NULL`, alertGroupID)

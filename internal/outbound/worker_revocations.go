@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"sync"
+
+	"github.com/tokayops/tokayops/internal/metrics"
 )
 
 // revokeCalls takes back the calls nobody needs any more.
@@ -53,6 +55,10 @@ func (w *Worker) revocationPass(ctx context.Context) {
 			err := channel.Revoke(revokeCtx, ref)
 			cancel()
 			if err != nil {
+				// The provider refused, or did not answer. Counted here and
+				// nowhere else: a request it accepted stays silent, and a
+				// failure to record an accepted one is a different fault.
+				metrics.OutboundCallRevokeFailuresTotal.Inc()
 				log.Printf("outbound worker %s: take back %s of %s: %v", w.workerID, ref.ExternalRef, ref.IntentID, err)
 				return
 			}

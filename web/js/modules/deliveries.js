@@ -4,9 +4,10 @@
  * Three views over one resource. The block in an alert group's details shows
  * the group's paging and, from the claims on its events, its webhook
  * deliveries - it is read under the group's own permission and names nobody's
- * address. The journal of one delivery - attempts, observations, lifecycle
- * events - is the administrator's, and so is the operational log under
- * Activity. A decision about a stuck delivery is taken from the journal.
+ * address. The journal of one delivery - attempts, the external calls they
+ * made, observations, lifecycle events - is the administrator's, and so is
+ * the operational log under Activity. A decision about a stuck delivery is
+ * taken from the journal.
  *
  * Who wrote a journal line is read from actor_kind, never from the text of
  * the actor: a person is named through the users directory - which answers
@@ -364,6 +365,21 @@ function attemptWords(a, d) {
     }
 }
 
+/**
+ * An external call, as the journal says it. The provider's id and the
+ * effect's state are the call. "revoke requested" is only the provider
+ * having accepted a request to take it back. "withdrawn" is only the state,
+ * so a call that happened after that request is not called withdrawn.
+ */
+export function effectWords(effect) {
+    const ref = effect && effect.external_ref ? String(effect.external_ref) : '';
+    const state = humanClass(effect && effect.state);
+    const parts = [ref ? `Call ${ref}` : 'Call'];
+    if (state) parts.push(state);
+    if (effect && effect.revoke_requested_at) parts.push('revoke requested');
+    return parts.join(', ');
+}
+
 const machinery = new Set(['effect_bound', 'desired_raised', 'generation_started']);
 
 const eventWords = {
@@ -441,6 +457,21 @@ const eventLook = {
     duplicate_risk_accepted: ['type-journal-decision is-minor', 'copy'],
 };
 
+function effectRow(e) {
+    const words = effectWords(e);
+    const tone = e.state === 'withdrawn' ? 'failed'
+        : e.revoke_requested_at ? 'retry'
+            : e.state === 'happened' ? 'ok' : 'open';
+    const icon = { ok: 'send', failed: 'x-circle', retry: 'refresh-cw', open: 'loader' }[tone];
+    return timelineItem({
+        classes: `journal-effect ${{ ok: 'type-notification_sent is-key', failed: 'type-notification_failed is-key',
+            retry: 'type-journal-retry is-minor', open: 'type-journal-open is-minor' }[tone]}`,
+        icon, at: e.updated_at,
+        message: escapeHtml(words),
+        attrs: ` data-effect-state="${escapeAttr(e.state || '')}"`,
+    });
+}
+
 function eventRow(e) {
     const [classes, icon] = eventLook[e.kind] || ['type-journal-machinery is-minor', 'settings-2'];
     return timelineItem({
@@ -460,6 +491,7 @@ function history(journal) {
     const d = journal.delivery;
     const lines = [];
     (journal.attempts || []).forEach(a => lines.push({ at: a.started_at || a.finished_at, html: attemptRow(a, d) }));
+    (journal.effects || []).forEach(e => lines.push({ at: e.updated_at, html: effectRow(e) }));
     (journal.events || []).filter(e => !machinery.has(e.kind)).forEach(e => lines.push({ at: e.at, html: eventRow(e) }));
     lines.sort((x, y) => new Date(x.at || 0) - new Date(y.at || 0));
     if (lines.length === 0) return '<div class="journal-none">No activity yet.</div>';

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/tokayops/tokayops/internal/model"
 )
 
@@ -78,6 +79,44 @@ func (s *Store) GetPhoneContact(ctx context.Context, userID string) (*model.Phon
 	return scanPhoneContact(s.db.QueryRowContext(ctx, `
 		SELECT value, verified_at, pinned_integration_id, updated_at
 		FROM user_contacts WHERE user_id = $1 AND kind = 'phone'`, userID))
+}
+
+// PhoneContacts reads the phone of each id in one query. An id with no row
+// is absent from the map, which is a person with no number. The map holds
+// the numbers; callers that answer a browser must not put them in the answer.
+func (s *Store) PhoneContacts(ctx context.Context, userIDs []string) (map[string]*model.PhoneContact, error) {
+	out := make(map[string]*model.PhoneContact)
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT user_id, value, verified_at, pinned_integration_id, updated_at
+		FROM user_contacts
+		WHERE kind = 'phone' AND user_id = ANY($1)`, pq.Array(userIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var userID string
+		var value string
+		var verifiedAt sql.NullTime
+		var pinned sql.NullString
+		var updated time.Time
+		if err := rows.Scan(&userID, &value, &verifiedAt, &pinned, &updated); err != nil {
+			return nil, err
+		}
+		contact := &model.PhoneContact{Value: value, PinnedIntegrationID: pinned.String, UpdatedAt: updated}
+		if verifiedAt.Valid {
+			at := verifiedAt.Time
+			contact.VerifiedAt = &at
+		}
+		out[userID] = contact
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func scanPhoneContact(row *sql.Row) (*model.PhoneContact, error) {

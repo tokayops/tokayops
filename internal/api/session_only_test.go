@@ -118,6 +118,7 @@ func TestAnAPITokenIsRefusedAndNothingHappens(t *testing.T) {
 		{http.MethodPost, "/api/auth/me/phone/dnd-check", `{"sender":"+15005550006"}`},
 		{http.MethodPost, "/api/auth/me/phone/dnd-confirm", `{"sender":"+15005550006"}`},
 		{http.MethodGet, "/api/auth/me/phone/vcard", ``},
+		{http.MethodPost, "/api/v1/call-reachability", `{"user_ids":["token-owner"]}`},
 	} {
 		t.Run(route.method+" "+route.path, func(t *testing.T) {
 			spy.mu.Lock()

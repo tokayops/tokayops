@@ -154,6 +154,15 @@ func applyReceiptSchema(ctx context.Context, tx *sql.Tx) error {
 			sql: `CREATE INDEX IF NOT EXISTS idx_outbound_provider_events_attempt
 				ON outbound_provider_events (attempt_id)`,
 		},
+		{
+			// When a call first found the account full. Empty until then. A
+			// recheck writes the same statement and must not move a value that
+			// is already there; the gauge reads it only while the commitment
+			// is still pending.
+			what: "add the capacity wait to the commitments",
+			sql: `ALTER TABLE outbound_intents
+				ADD COLUMN IF NOT EXISTS capacity_wait_since TIMESTAMPTZ`,
+		},
 	} {
 		if _, err := tx.ExecContext(ctx, step.sql); err != nil {
 			return fmt.Errorf("%s: %w", step.what, err)

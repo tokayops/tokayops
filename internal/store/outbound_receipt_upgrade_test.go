@@ -22,10 +22,21 @@ func TestAStartFromV030AddsTheWaitForTheProvidersWord(t *testing.T) {
 		}
 	}
 	for _, column := range []string{"receipt_deadline", "obligation_withdrawn_at",
-		"obligation_withdrawn_reason", "obligation_withdrawn_actor"} {
+		"obligation_withdrawn_reason", "obligation_withdrawn_actor",
+		"capacity_wait_since"} {
 		if !hasColumn(t, s, "outbound_intents", column) {
 			t.Errorf("the start did not add outbound_intents.%s", column)
 		}
+	}
+	var dataType, nullable string
+	if err := s.db.QueryRow(`
+		SELECT data_type, is_nullable FROM information_schema.columns
+		WHERE table_name = 'outbound_intents' AND column_name = 'capacity_wait_since'`).
+		Scan(&dataType, &nullable); err != nil {
+		t.Fatal(err)
+	}
+	if dataType != "timestamp with time zone" || nullable != "YES" {
+		t.Fatalf("capacity_wait_since is %s, nullable %s", dataType, nullable)
 	}
 	if !hasColumn(t, s, "outbound_attempts", "bound_context") {
 		t.Error("the start did not add outbound_attempts.bound_context")

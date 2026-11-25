@@ -1429,7 +1429,9 @@ func TestTheTwoWaysAPayloadCanBeUnusable(t *testing.T) {
 	t.Run("a schema from a newer build", func(t *testing.T) {
 		s := setupTestDB(t)
 		s.SetRenderEnvironment("https://tokay.example", "UTC")
-		intentID := announcementCarrying(t, s, 2, announcement)
+		// Schema 2 is the call fact this build writes and draws. Schema 3 is
+		// the row a newer build admitted, and this one leaves it pending.
+		intentID := announcementCarrying(t, s, 3, announcement)
 
 		token := claimHandoff(t, s, intentID)
 		_, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
@@ -1445,6 +1447,15 @@ func TestTheTwoWaysAPayloadCanBeUnusable(t *testing.T) {
 		if status := statusOf(t, s, intentID); status != outbound.StatusPending {
 			t.Fatalf("the commitment is %s; the build that wrote it will never get it back",
 				status)
+		}
+		var attempts int
+		if err := s.db.QueryRow(
+			`SELECT count(*) FROM outbound_attempts
+			 WHERE intent_id = $1 AND record_kind = 'attempt'`, intentID).Scan(&attempts); err != nil {
+			t.Fatalf("count attempts: %v", err)
+		}
+		if attempts != 0 {
+			t.Fatalf("%d attempts were written for a payload this build cannot render", attempts)
 		}
 	})
 
@@ -1471,6 +1482,49 @@ func TestTheTwoWaysAPayloadCanBeUnusable(t *testing.T) {
 			t.Fatalf("the commitment is %s, and nobody will be sent to look at it", status)
 		}
 	})
+}
+
+// TestASwappedCallReasonIsNotDelivered. The reason is inside the digest, so
+// changing it on a row that was already admitted is a different announcement
+// under a promise that named the first one. It ends, and no attempt is opened:
+// an attempt would mean the network might have been asked to send the line
+// that was not admitted.
+func TestASwappedCallReasonIsNotDelivered(t *testing.T) {
+	s := setupTestDB(t)
+	s.SetRenderEnvironment("https://tokay.example", "UTC")
+	seedUsers(t, s, "u-alice")
+
+	slot := time.Now().Add(time.Hour).UTC()
+	result := mustSubmit(t, s, announcedWithCallReason(t, "sched-swapped", slot, keys.CallReasonNoNumber))
+	intentID := result.IntentIDs[0]
+	exec(t, s, `
+		UPDATE outbound_intents
+		SET payload = jsonb_set(payload, '{call_reason}', '"unverified"')
+		WHERE id = $1`, intentID)
+
+	token := claimHandoff(t, s, intentID)
+	begun, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
+		IntentID: intentID, LeaseToken: token, WorkerID: "worker-1",
+		Preparation: outbound.PreparationReady, BoundEndpoint: "U0001",
+	})
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if begun.Outcome != outbound.BeginPreparedPermanent {
+		t.Fatalf("a swapped call reason answered %q", begun.Outcome)
+	}
+	if status := statusOf(t, s, intentID); status != outbound.StatusPermanentFailed {
+		t.Fatalf("the commitment is %s", status)
+	}
+	var attempts int
+	if err := s.db.QueryRow(
+		`SELECT count(*) FROM outbound_attempts
+		 WHERE intent_id = $1 AND record_kind = 'attempt'`, intentID).Scan(&attempts); err != nil {
+		t.Fatalf("count attempts: %v", err)
+	}
+	if attempts != 0 {
+		t.Fatalf("%d attempts were opened over a swapped call reason", attempts)
+	}
 }
 
 // relabel moves a claim and its commitments to another kind at once.

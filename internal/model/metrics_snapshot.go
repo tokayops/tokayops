@@ -45,6 +45,22 @@ type MetricsSnapshot struct {
 	// when the process dies between commit and Inc. Every family reports, zero
 	// included, so increase() has a base from the first scrape.
 	OutboundNoTargetsAdmissions []OutboundFamilyCount
+
+	// OutboundCallReceiptOverdue is how many phone calls are in
+	// awaiting_receipt with a receipt_deadline more than five minutes past.
+	// The deadline is written once, when the wait starts. Zero when none are.
+	OutboundCallReceiptOverdue int
+
+	// OutboundCallEventsUnmatched is how many provider events are still
+	// unmatched and older than fifteen minutes. A fresh unmatched event is
+	// not counted: it may still find its attempt. Zero when none are.
+	OutboundCallEventsUnmatched int
+
+	// OutboundCallCapacityWaitSeconds is how long the oldest pending phone
+	// call has been waiting for account capacity, measured from
+	// capacity_wait_since. Zero when nobody is waiting, so a wait that has
+	// ended does not keep its last age.
+	OutboundCallCapacityWaitSeconds float64
 }
 
 // OutboundFamilyCount is one delivery family's count of something.

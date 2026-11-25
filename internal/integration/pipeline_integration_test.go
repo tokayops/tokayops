@@ -475,7 +475,7 @@ func (c *recordingChannel) Prepare(ctx context.Context, intent outbound.Intent) 
 	// the domain has to overrule.
 	switch intent.KeyKind {
 	case keys.KindHandoff:
-		if _, err := keys.DecodeHandoffPayloadV1(
+		if _, err := keys.DecodeHandoffPayload(
 			intent.PayloadSchemaVersion, intent.Payload); err != nil {
 			return outbound.Impossible("payload_unreadable", err.Error())
 		}

@@ -291,6 +291,10 @@ func (a *API) RegisterRoutes(e *echo.Echo) {
 	// Providers: read-only capability discovery for the policy editor.
 	v1.GET("/providers", a.ListProviders)
 
+	// Who, of the people a schedule or a policy names, will not take a call.
+	// Session only: an API token does not read this. The handler refuses it.
+	v1.POST("/call-reachability", a.CallReachability)
+
 	// Escalation Policies (Phase 4)
 	v1.GET("/policies", a.ListPolicies, a.Require(rbac.ActionPolicyList, ScopeGlobal()))
 	v1.GET("/policies/:id", a.GetPolicy, a.Require(rbac.ActionPolicyView, ScopeFromResource("policy", "id")))

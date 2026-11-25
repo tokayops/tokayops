@@ -48,6 +48,9 @@ arrived is recorded as exactly that rather than guessed at.
   signature-verified endpoint. Toggled per integration.
 - Telegram channel: outbound delivery, policy routing and Ack/Resolve buttons
   via a secret-verified webhook. Toggled per integration.
+- Phone calls through Twilio: a policy step rings a verified number. See
+  [Phone calls](#phone-calls) for the account, the public URL and how a person
+  connects their phone.
 - Generic outgoing webhooks as durable deliveries: HMAC-signed, SSRF-guarded,
   retried with backoff for up to a day, with a per-subscriber delivery log and
   an idempotent replay. The contract is under "Outgoing Webhooks" below.
@@ -85,7 +88,7 @@ TokayOps uses a YAML configuration file (`tokay.yaml`) and environment variables
 | `JWT_SECRET` | Secret key for signing tokens | `dev-secret-key` (Required in PROD) |
 | `APP_ENV` | Environment mode | `development` (Set to `production` for secure cookies + CSRF) |
 | `CSRF_ENABLED` | Explicitly enable CSRF protection | `false` (auto-enabled in production) |
-| `TOKAY_SELF_URL` | TokayOps base URL for clickable links in Slack (e.g. `https://tokayops.example.com`) | - |
+| `TOKAY_SELF_URL` | Public base URL of this instance: clickable links in Slack, and where call outcomes are reported (e.g. `https://tokayops.example.com`) | - |
 | `ENCRYPTION_KEY` | 32-byte hex key for integrations config encryption | **Required** |
 | `TOKAY_DELIVERY_RETENTION_DAYS` | How many days the history of finished deliveries is kept; `0` keeps it for good | `30` |
 
@@ -283,6 +286,51 @@ URL, secret and headers, and the response names it in `delivery_id`.
 ### Legacy Endpoints
 `/api/v1/incidents/*` endpoints are aliased to `/api/v1/alert-groups/*` for backward compatibility.
 
+## Phone calls
+
+A phone call is a voice page through Twilio. Nothing calls until an escalation
+policy has a Phone Call step and a Twilio integration exists. A policy that is
+already in use does not start calling on its own.
+
+A Twilio integration is one sender number, in international form
+(`+14155550100`), and the prefixes it may call: `+7` for one country, `+` for
+every number. Several are allowed, each with its own number and its own
+coverage. Integrations on one account share the lowest calls-per-second and
+the lowest number of calls at once that any of them states. Slack stays one
+outbound integration per install.
+
+The calls-per-second setting runs from 1 to 5. A rate above 1 needs an
+approved Twilio Business Profile. Without one, Twilio keeps the account at 1
+call per second and about 2 or 3 calls at once, whatever higher number is
+written here. With one, the account can raise itself to 5 calls per second,
+and Twilio does not cap how many calls run together. Set the integration to
+the rate the account actually has. A higher number only moves the queue from
+here to Twilio.
+
+`TOKAY_SELF_URL` has to be the public HTTPS address of this instance. Twilio
+reports how a call went to `{TOKAY_SELF_URL}/twilio/voice/status`. Until it is
+set, calls are not placed: the outcome would have nowhere to go. The same
+setting is what Slack links, Ack/Resolve buttons and the OIDC redirect already
+use; see [Deployment](#deployment).
+
+Each person connects their own number from the profile:
+
+1. Save it in international form: a plus, the country code and the number.
+   A replacement has to be verified again.
+2. Ask to be called and enter the six-digit code the call speaks. Calls go
+   only to a verified number. When more than one integration can reach the
+   number, the person can choose which one places the calls.
+3. Save the sender numbers as one contact. The profile offers a card of every
+   sender that may call this phone. On iPhone, turn on Emergency Bypass for
+   that contact's ringtone and allow the contact in every Focus, Sleep
+   included. On Android, star the contact and allow starred contacts in Do Not
+   Disturb and in Bedtime.
+4. Place a test call from each sender number with Do Not Disturb on and the
+   phone silenced, and mark each one that rang. A number that has not been
+   checked can still be called, and the phone may silence it.
+
+A number that no enabled integration covers is not called.
+
 ## Deployment
 
 Prebuilt images are published to GHCR for `linux/amd64` and `linux/arm64`:
@@ -339,7 +387,8 @@ Two things that are easy to miss:
   reverse proxy in front.
 - `TOKAY_SELF_URL` must be your public HTTPS URL. Without it the app still runs,
   but Slack/Telegram Ack/Resolve buttons are hidden and Telegram linking cannot
-  complete.
+  complete. Phone calls are not placed until it is set: Twilio would have
+  nowhere to report how a call went (`{TOKAY_SELF_URL}/twilio/voice/status`).
 
 ### Alertmanager receiver
 
@@ -417,7 +466,7 @@ then, read the release notes before every minor upgrade.
 - `internal/handoff`: Detects shift changes and admits the announcement.
 - `internal/ingester`: Alertmanager webhook ingestion.
 - `internal/model`: Data models (AlertGroup, User, etc.).
-- `internal/outbound`: Outbound delivery: durable commitments, the delivery workers, the fan-out of alert events to webhook subscribers, and the Slack, Telegram and outgoing webhook channels under `providers/`.
+- `internal/outbound`: Outbound delivery: durable commitments, the delivery workers, the fan-out of alert events to webhook subscribers, and the Slack, Telegram, phone and outgoing webhook channels under `providers/`.
 - `internal/store`: Database access layer (PostgreSQL).
 - `web`: Frontend assets (Vanilla JS + CSS).
 

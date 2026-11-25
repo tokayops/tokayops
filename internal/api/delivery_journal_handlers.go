@@ -111,6 +111,18 @@ type DeliveryObservationDTO struct {
 	Summary           string          `json:"summary,omitempty"`
 }
 
+// DeliveryEffectDTO is an external object an attempt made. State is what
+// became of it. RevokeRequestedAt is the other fact: the provider accepted
+// a request to take it back, which does not by itself make the state
+// withdrawn.
+type DeliveryEffectDTO struct {
+	AttemptID         string     `json:"attempt_id"`
+	ExternalRef       string     `json:"external_ref"`
+	State             string     `json:"state"`
+	RevokeRequestedAt *time.Time `json:"revoke_requested_at,omitempty"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
 // DeliveryEventDTO is one thing that happened to a commitment without a
 // network call: its creation, a withdrawal, an expiry, a person's decision.
 type DeliveryEventDTO struct {
@@ -137,6 +149,7 @@ type DeliveryJournalResponse struct {
 	Delivery     DeliveryDTO              `json:"delivery"`
 	Attempts     []DeliveryAttemptDTO     `json:"attempts"`
 	Observations []DeliveryObservationDTO `json:"observations"`
+	Effects      []DeliveryEffectDTO      `json:"effects"`
 	Events       []DeliveryEventDTO       `json:"events"`
 }
 
@@ -231,6 +244,7 @@ func journalResponse(j *outbound.Journal) DeliveryJournalResponse {
 		Delivery:     deliveryDTO(j.Intent),
 		Attempts:     []DeliveryAttemptDTO{},
 		Observations: []DeliveryObservationDTO{},
+		Effects:      []DeliveryEffectDTO{},
 		Events:       []DeliveryEventDTO{},
 	}
 	for _, a := range j.Attempts {
@@ -251,6 +265,12 @@ func journalResponse(j *outbound.Journal) DeliveryJournalResponse {
 			ResultDetail: o.ProviderResultDetail, AppliedRevision: o.AppliedRevision,
 			Receipt: o.Receipt, ReceiptRecorded: o.ReceiptRecorded,
 			ReceiptRedactedAt: o.ReceiptRedactedAt, Summary: o.Summary,
+		})
+	}
+	for _, e := range j.Effects {
+		out.Effects = append(out.Effects, DeliveryEffectDTO{
+			AttemptID: e.AttemptID, ExternalRef: e.ExternalRef, State: string(e.State),
+			RevokeRequestedAt: e.RevokeRequestedAt, UpdatedAt: e.UpdatedAt,
 		})
 	}
 	for _, e := range j.Events {
@@ -409,7 +429,7 @@ func (a *API) ListDeliveries(c echo.Context) error {
 
 // GetDeliveryJournal godoc
 // @Summary The journal of one delivery
-// @Description Everything the system knows about one commitment: what it is, every attempt with its outcome, results that arrived late, and what happened to it without a call - withdrawals, expiry, decisions. The id is the same one the webhook routes call a delivery.
+// @Description Everything the system knows about one commitment: what it is, every attempt with its outcome, results that arrived late, the external calls those attempts made, and what happened to it without a call - withdrawals, expiry, decisions. A revoke request the provider accepted is a separate fact from the call's state. The id is the same one the webhook routes call a delivery.
 // @Tags deliveries
 // @Produce json
 // @Param id path string true "Delivery ID"

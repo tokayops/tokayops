@@ -6063,6 +6063,29 @@ body::before {
     height: 18px;
 }
 
+/* display:flex on the alert box beats the user-agent [hidden] rule. */
+.policy-call-warnings[hidden],
+.call-reach-line[hidden] {
+    display: none;
+}
+
+.policy-call-warnings {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+}
+
+.call-reach-line {
+    margin: 12px 0 0;
+    font-size: 0.9rem;
+    color: var(--text-muted);
+}
+
+.call-reach-line.policy-builder-alert {
+    margin-bottom: 0;
+    color: inherit;
+}
+
 /* Policy Meta Section */
 .policy-meta-section {
     display: grid;

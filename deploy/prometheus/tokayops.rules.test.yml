@@ -406,6 +406,97 @@ tests:
               summary: "2 alert cards are behind the alert they show"
               description: "The desired state of a card was raised and no attempt has applied it for ten minutes. Check the notification worker and the provider."
 
+  # ---- calls ----
+  # The receipt and unmatched gauges are already the aged counts. These tests
+  # are the rule's hold, not which column the gauge reads. That the receipt
+  # gauge ignores created_at and updated_at is a store test.
+  - interval: 1m
+    input_series:
+      - series: outbound_call_receipt_overdue
+        values: '1x8 0x4'
+      - series: outbound_call_events_unmatched
+        values: '1x20'
+      - series: outbound_call_capacity_wait_seconds
+        values: '0 90 120 121 180 0'
+      - series: outbound_call_revoke_failures_total
+        values: '0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CallReceiptStuck
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CallReceiptStuck
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "1 calls are past their receipt deadline"
+              description: "A phone call was accepted and its receipt_deadline is more than five minutes ago. Polls do not move that deadline. Check the phone worker and the provider."
+      - eval_time: 9m
+        alertname: CallReceiptStuck
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CallEventsUnmatched
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: CallEventsUnmatched
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "1 provider events have been unmatched for over 15 minutes"
+              description: "An event arrived and no attempt has claimed it. A fresh unmatched event can still find its attempt; one this old will not."
+      - eval_time: 2m
+        alertname: CallCapacityWaiting
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CallCapacityWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "A call has waited 2m 1s for account capacity"
+              description: "The account is at the number of concurrent calls Twilio allows. The waiting call is placed when one of those calls ends."
+      - eval_time: 5m
+        alertname: CallCapacityWaiting
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: CallRevokeFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: CallRevokeFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "A request to take a call back failed in the last 15 minutes"
+              description: "The provider refused the cancellation or did not answer it. A request it accepted is not counted. The process log names the call."
+      - eval_time: 19m
+        alertname: CallRevokeFailing
+        exp_alerts: []
+
+  # A receipt count that drops before the hold elapses stays silent, and a
+  # capacity wait of exactly two minutes stays silent.
+  - interval: 1m
+    input_series:
+      - series: outbound_call_receipt_overdue
+        values: '1 1 1 0 0 0 0 0'
+      - series: outbound_call_events_unmatched
+        values: '0x20'
+      - series: outbound_call_capacity_wait_seconds
+        values: '120x10'
+      - series: outbound_call_revoke_failures_total
+        values: '4x20'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: CallReceiptStuck
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: CallEventsUnmatched
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CallCapacityWaiting
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CallRevokeFailing
+        exp_alerts: []
+
   # ---- the report: quantiles by family over 30 days ----
   # A day of pages, then four days of nothing. Sixty of every hundred pages
   # took under a second and the rest under five, so the quantiles are known:

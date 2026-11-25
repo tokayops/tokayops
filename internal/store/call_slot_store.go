@@ -159,6 +159,19 @@ func takeCallSlotTx(ctx context.Context, tx *sql.Tx, gate *callGate, intent outb
 		intent.TargetRef, intent.ID); err != nil {
 		return fmt.Errorf("take the call slot of %s: %w", intent.TargetRef, err)
 	}
+	// This call took the room, so it is not waiting for one. Neither is any
+	// other pending call to the same person: their slot is now held, and a
+	// date left on them would be counted again once the slot frees. They are
+	// not claimed. This commitment is still pending here, so the same
+	// statement covers it.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE outbound_intents
+		SET capacity_wait_since = NULL
+		WHERE provider = $1 AND target_ref = $2 AND status = 'pending'
+		  AND capacity_wait_since IS NOT NULL`,
+		keys.ProviderPhone, intent.TargetRef); err != nil {
+		return fmt.Errorf("end the capacity wait for calls to %s: %w", intent.TargetRef, err)
+	}
 	return nil
 }
 
@@ -166,13 +179,72 @@ func takeCallSlotTx(ctx context.Context, tx *sql.Tx, gate *callGate, intent outb
 // record, the lease given up. The claim's own predicate decides when it is
 // taken again - for a held slot, once the owner ends; for a full account,
 // after the wait given.
-func waitForCallTx(ctx context.Context, tx *sql.Tx, intentID string, after time.Duration) error {
+//
+// capacityWait is the account being full. Only that wait starts the clock,
+// and only while the clock is not already running: the recheck a few seconds
+// later is the same statement and must not move the start. A held slot is a
+// different wait. A lease taken while the slot was free can still arrive
+// here after somebody else took it, and that arrival ends the clock.
+func waitForCallTx(ctx context.Context, tx *sql.Tx, intentID string, after time.Duration, capacityWait bool) error {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE outbound_intents
 		SET lease_token = NULL, locked_until = NULL, worker_id = NULL,
-		    next_attempt_at = clock_timestamp() + make_interval(secs => $2), updated_at = now()
-		WHERE id = $1`, intentID, after.Seconds()); err != nil {
+		    next_attempt_at = clock_timestamp() + make_interval(secs => $2),
+		    capacity_wait_since = CASE
+		        WHEN $3 THEN COALESCE(capacity_wait_since, now())
+		        ELSE NULL END,
+		    updated_at = now()
+		WHERE id = $1`, intentID, after.Seconds(), capacityWait); err != nil {
 		return fmt.Errorf("send %s back to wait for its call: %w", intentID, err)
 	}
 	return nil
+}
+
+// How late a phone call's receipt, and how old an unmatched provider event,
+// before the call gauges count them. The rules wait on top of these ages:
+// CallReceiptStuck holds for five minutes once the gauge is above zero, and
+// CallEventsUnmatched holds for fifteen. The capacity-wait gauge reports the
+// age itself; its two minutes live in the rule.
+const (
+	callReceiptOverdue    = 5 * time.Minute
+	callEventUnmatchedAge = 15 * time.Minute
+)
+
+// readCallGauges is the three call series the collector reads from the
+// database. Each is one statement, in the snapshot's order, so a scrape that
+// gives up cancels the one it is on and the collector reports none of them.
+//
+// Ages are the database's. Taken from the process clock they would report the
+// drift between two machines as a wait.
+func (s *Store) readCallGauges(ctx context.Context) (overdue, unmatched int, capacityWait float64, err error) {
+	snapshotStep(11)
+	if err = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM outbound_intents
+		WHERE provider = $1 AND status = 'awaiting_receipt'
+		  AND receipt_deadline < now() - make_interval(secs => $2)`,
+		keys.ProviderPhone, callReceiptOverdue.Seconds()).Scan(&overdue); err != nil {
+		return 0, 0, 0, fmt.Errorf("call receipt overdue query: %w", err)
+	}
+
+	snapshotStep(12)
+	if err = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM outbound_provider_events
+		WHERE state = 'unmatched'
+		  AND received_at < now() - make_interval(secs => $1)`,
+		callEventUnmatchedAge.Seconds()).Scan(&unmatched); err != nil {
+		return 0, 0, 0, fmt.Errorf("unmatched provider events query: %w", err)
+	}
+
+	snapshotStep(13)
+	// Pending only. A row that has left pending is not waiting, even if a
+	// writer forgot to clear the column. Nobody waiting reports zero, so a
+	// wait that has ended stops ringing instead of keeping its last age.
+	if err = s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(capacity_wait_since))), 0)::double precision
+		FROM outbound_intents
+		WHERE provider = $1 AND status = 'pending' AND capacity_wait_since IS NOT NULL`,
+		keys.ProviderPhone).Scan(&capacityWait); err != nil {
+		return 0, 0, 0, fmt.Errorf("call capacity wait query: %w", err)
+	}
+	return overdue, unmatched, capacityWait, nil
 }

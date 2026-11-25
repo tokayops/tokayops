@@ -2688,16 +2688,19 @@ var snapshotSteps = []struct {
 	name  string
 	table string
 }{
-	{"active alert groups", "alert_groups"},            // 1
-	{"alert groups by status", "alert_groups"},         // 2
-	{"teams without on-call", "teams"},                 // 3
-	{"teams with permanent on-call", "schedules"},      // 4
-	{"teams without policy", "teams"},                  // 5
-	{"outbox events by status", "event_outbox"},        // 6
-	{"outbound intents by status", "outbound_intents"}, // 7
-	{"outbound queue lateness", "outbound_intents"},    // 8
-	{"outbound cards behind", "outbound_intents"},      // 9
-	{"no-targets admissions", "outbound_batches"},      // 10
+	{"active alert groups", "alert_groups"},                   // 1
+	{"alert groups by status", "alert_groups"},                // 2
+	{"teams without on-call", "teams"},                        // 3
+	{"teams with permanent on-call", "schedules"},             // 4
+	{"teams without policy", "teams"},                         // 5
+	{"outbox events by status", "event_outbox"},               // 6
+	{"outbound intents by status", "outbound_intents"},        // 7
+	{"outbound queue lateness", "outbound_intents"},           // 8
+	{"outbound cards behind", "outbound_intents"},             // 9
+	{"no-targets admissions", "outbound_batches"},             // 10
+	{"call receipt overdue", "outbound_intents"},              // 11
+	{"unmatched provider events", "outbound_provider_events"}, // 12
+	{"call capacity wait", "outbound_intents"},                // 13
 }
 
 func snapshotStep(step int) {
@@ -2952,6 +2955,18 @@ func (s *Store) GetMetricsSnapshot(ctx context.Context) (*model.MetricsSnapshot,
 				model.OutboundFamilyCount{Family: family})
 		}
 	}
+
+	// 11-13. Phone calls past their receipt deadline, unmatched provider
+	// events old enough to have missed their attempt, and how long a pending
+	// call has been waiting for account capacity. Zero when there is nothing
+	// to say, so a cleared wait stops ringing.
+	overdue, unmatched, capacityWait, err := s.readCallGauges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap.OutboundCallReceiptOverdue = overdue
+	snap.OutboundCallEventsUnmatched = unmatched
+	snap.OutboundCallCapacityWaitSeconds = capacityWait
 
 	return snap, nil
 }

@@ -792,6 +792,16 @@ const API = {
         list: () => request('/providers'),
     },
 
+    // Who, of these people, will not take a call. The answer is a reason
+    // per person. It does not carry numbers.
+    calls: {
+        reachability: (userIds, options = {}) => request('/call-reachability', {
+            ...options,
+            method: 'POST',
+            body: JSON.stringify({ user_ids: userIds }),
+        }),
+    },
+
     policies: {
         /**
          * List all escalation policies

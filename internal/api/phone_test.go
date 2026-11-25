@@ -25,11 +25,13 @@ var testAccountSID = "AC" + strings.Repeat("0", 31) + "1"
 
 // fakePhoneStore records what the routes asked of it, in order.
 type fakePhoneStore struct {
-	mu       sync.Mutex
-	calls    []string
-	contact  *model.PhoneContact
-	reserve  error
-	issuedTo string
+	mu          sync.Mutex
+	calls       []string
+	contact     *model.PhoneContact
+	contacts    map[string]*model.PhoneContact
+	contactsErr error
+	reserve     error
+	issuedTo    string
 }
 
 func (f *fakePhoneStore) record(call string) {
@@ -51,6 +53,19 @@ func (f *fakePhoneStore) called(name string) bool {
 
 func (f *fakePhoneStore) GetPhoneContact(context.Context, string) (*model.PhoneContact, error) {
 	return f.contact, nil
+}
+func (f *fakePhoneStore) PhoneContacts(_ context.Context, ids []string) (map[string]*model.PhoneContact, error) {
+	f.record("PhoneContacts")
+	if f.contactsErr != nil {
+		return nil, f.contactsErr
+	}
+	out := make(map[string]*model.PhoneContact, len(ids))
+	for _, id := range ids {
+		if c, ok := f.contacts[id]; ok {
+			out[id] = c
+		}
+	}
+	return out, nil
 }
 func (f *fakePhoneStore) SetPhoneContact(_ context.Context, _ string, value string) (*model.PhoneContact, error) {
 	f.record("SetPhoneContact")
@@ -91,6 +106,7 @@ func (f *fakePhoneStore) ConfirmDNDCheck(context.Context, string, string) error 
 	return nil
 }
 func (f *fakePhoneStore) PhoneDNDChecks(context.Context, string) (map[string]time.Time, error) {
+	f.record("PhoneDNDChecks")
 	return map[string]time.Time{}, nil
 }
 
@@ -109,6 +125,7 @@ func (f *fakeCaller) CreateCall(_ context.Context, _ model.TwilioConfig, call tw
 
 type phoneHarness struct {
 	e      *echo.Echo
+	store  *store.MockStore
 	phone  *fakePhoneStore
 	caller *fakeCaller
 	token  string
@@ -131,7 +148,7 @@ func newPhoneHarness(t *testing.T, phone string) *phoneHarness {
 		Direction: model.IntegrationDirectionOutbound, Name: "US", Enabled: true, Config: cfg}); err != nil {
 		t.Fatalf("CreateIntegration: %v", err)
 	}
-	h := &phoneHarness{e: echo.New(), phone: &fakePhoneStore{}, caller: &fakeCaller{}}
+	h := &phoneHarness{e: echo.New(), store: s, phone: &fakePhoneStore{}, caller: &fakeCaller{}}
 	if phone != "" {
 		h.phone.contact = &model.PhoneContact{Value: phone}
 	}
@@ -285,5 +302,125 @@ func TestTheVCardNamesTheSenders(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "FN:TokayOps") || !strings.Contains(body, "TEL;TYPE=WORK,VOICE:+15005550006") {
 		t.Fatalf("vcard = %q", body)
+	}
+}
+
+// The whole rotation is asked, not the person on duty. A missing Do Not
+// Disturb check is not a reason, and the numbers the check was made with
+// do not come back.
+func TestCallReachabilityCountsTheRotation(t *testing.T) {
+	h := newPhoneHarness(t, "")
+	verified := time.Now()
+	const (
+		onDuty     = "+14155550100"
+		uncovered  = "+79001234567"
+		unverified = "+14155550102"
+	)
+	h.phone.contacts = map[string]*model.PhoneContact{
+		"ada": {Value: onDuty, VerifiedAt: &verified},
+		"cy":  {Value: unverified},
+		"dee": {Value: uncovered, VerifiedAt: &verified},
+	}
+
+	rec := h.do(http.MethodPost, "/api/v1/call-reachability",
+		`{"user_ids":["ada","bea","cy","dee","ada"," "]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, number := range []string{onDuty, uncovered, unverified} {
+		if strings.Contains(body, number) {
+			t.Fatalf("the answer carries a number: %s", body)
+		}
+	}
+	if h.phone.called("PhoneDNDChecks") {
+		t.Fatal("a missing Do Not Disturb check was consulted")
+	}
+	var resp callReachResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := []callReachPerson{
+		{UserID: "ada", Reason: ""},
+		{UserID: "bea", Reason: "no_number"},
+		{UserID: "cy", Reason: "unverified"},
+		{UserID: "dee", Reason: "not_covered"},
+	}
+	if len(resp.People) != len(want) {
+		t.Fatalf("people = %+v, want %d", resp.People, len(want))
+	}
+	for i, person := range want {
+		if resp.People[i] != person {
+			t.Errorf("person %d = %+v, want %+v", i, resp.People[i], person)
+		}
+	}
+}
+
+func TestCallReachabilityRefusesWhatItCannotRead(t *testing.T) {
+	h := newPhoneHarness(t, "")
+	verified := time.Now()
+	h.phone.contacts = map[string]*model.PhoneContact{
+		"ada": {Value: "+14155550100", VerifiedAt: &verified},
+	}
+	// The mock still refuses a second outbound Twilio row. Replace the one
+	// the harness created: an unreadable config must fail the whole answer,
+	// not drop that integration and call everyone covered.
+	if _, err := h.store.DeleteIntegration(context.Background(), "tw-us", "test"); err != nil {
+		t.Fatalf("delete integration: %v", err)
+	}
+	if err := h.store.CreateIntegration(&model.Integration{
+		ID: "tw-bad", Type: model.IntegrationTypeTwilio, Direction: model.IntegrationDirectionOutbound,
+		Name: "bad", Enabled: true, Config: []byte(`{`),
+	}); err != nil {
+		t.Fatalf("broken integration: %v", err)
+	}
+	rec := h.do(http.MethodPost, "/api/v1/call-reachability", `{"user_ids":["ada"]}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "+14155550100") {
+		t.Fatalf("the error carries the number: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"people"`) {
+		t.Fatalf("a partial answer was written: %s", rec.Body.String())
+	}
+}
+
+func TestCallReachabilityNeedsThePhoneStore(t *testing.T) {
+	s := store.NewMockStore()
+	const userID = "phone-user"
+	if err := s.CreateUser(&model.User{ID: userID, Email: "p@phone.test", Name: "P"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	a := NewAPI(s, nil, nil, nil, "", nil)
+	e := echo.New()
+	a.RegisterRoutes(e)
+	token, err := auth.GenerateToken(userID)
+	if err != nil {
+		t.Fatalf("GenerateToken: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/call-reachability", strings.NewReader(`{"user_ids":["ada"]}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.AddCookie(&http.Cookie{Name: AuthCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCallReachabilityRefusesADirectory(t *testing.T) {
+	h := newPhoneHarness(t, "")
+	ids := make([]string, maxCallReachPeople+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("u%d", i)
+	}
+	body, _ := json.Marshal(callReachRequest{UserIDs: ids})
+	rec := h.do(http.MethodPost, "/api/v1/call-reachability", string(body))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if h.phone.called("PhoneContacts") {
+		t.Fatal("a directory-sized list was read")
 	}
 }
