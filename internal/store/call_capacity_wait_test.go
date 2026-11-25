@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,5 +446,185 @@ func TestTakingTheSlotDoesNotDeadlockWithAnEarlierStop(t *testing.T) {
 	}
 	if _, _, wait := callGaugeOf(t, s); wait != 0 {
 		t.Errorf("a voided wait reports %v seconds", wait)
+	}
+}
+
+// pauseBeforeTheSlot stops the next call after its transaction has started and
+// before it locks the person's slot. now() is already frozen. release lets it
+// continue. The hook clears itself, so a call made while this one waits is
+// not paused too.
+func pauseBeforeTheSlot(t *testing.T) (entered <-chan struct{}, release func()) {
+	t.Helper()
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	beforeCallSlotLock = func() {
+		beforeCallSlotLock = nil
+		close(started)
+		<-resume
+	}
+	release = func() { once.Do(func() { close(resume) }) }
+	t.Cleanup(func() {
+		beforeCallSlotLock = nil
+		release()
+	})
+	return started, release
+}
+
+func beginAtLimit(s *Store, intentID, token string, limit int) (outbound.BeginAttemptResult, error) {
+	return s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
+		IntentID: intentID, LeaseToken: token, WorkerID: "worker-1",
+		Preparation: outbound.PreparationReady, BoundEndpoint: "+79161234567",
+		BoundContext: testAccount,
+		Capacity:     &outbound.CallCapacity{AccountScope: testAccount.AccountScope, CPS: 1000, MaxConcurrent: limit},
+	})
+}
+
+// goBegin runs one begin on the side. release is called when the test ends,
+// and the begin is waited out before the next test truncates: an open
+// transaction there blocks that truncate.
+func goBegin(t *testing.T, s *Store, intentID, token string, limit int, release func()) (<-chan outbound.BeginAttemptResult, <-chan error) {
+	t.Helper()
+	started := make(chan outbound.BeginAttemptResult, 1)
+	failed := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		result, err := beginAtLimit(s, intentID, token, limit)
+		if err != nil {
+			failed <- err
+			return
+		}
+		started <- result
+	}()
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+	})
+	return started, failed
+}
+
+// now() is the start of the transaction. A call that has already begun, and
+// is waiting to lock the slot, must not date the end of a capacity wait from
+// that start: a wait recorded after the transaction began and before the lock
+// is a real wait, and taking the slot ends it.
+func TestASlotTakeVoidsAWaitThatStartedWhileItWaited(t *testing.T) {
+	s := setupTestDB(t)
+	_, holderAttempt := holdTheAccount(t, s, "U0002", "CA-holder")
+	_, waiter := admitCallTo(t, s, "U0001")
+	_, taker := admitCallTo(t, s, "U0001")
+	// A claim takes every due call, up to its limit. The waiter stays out
+	// until its own begin: otherwise this claim leases it, and that begin
+	// cannot find it.
+	exec(t, s, `UPDATE outbound_intents SET next_attempt_at = now() + interval '1 hour' WHERE id = $1`, waiter)
+	takerToken := claimCall(t, s, taker)
+
+	entered, release := pauseBeforeTheSlot(t)
+	started, failed := goBegin(t, s, taker, takerToken, 10, release)
+	select {
+	case <-entered:
+	case err := <-failed:
+		t.Fatalf("the call failed before the slot: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call never reached the slot")
+	}
+
+	if got := beginAtCapacity(t, s, waiter, 1); got.Outcome != outbound.BeginWaiting {
+		t.Fatalf("the wait answered %s", got.Outcome)
+	}
+	if _, ok := capacityWaitSince(t, s, waiter); !ok {
+		t.Fatal("the refusal did not record when the wait started")
+	}
+
+	endTheCall(t, s, holderAttempt, "CA-holder")
+	release()
+
+	select {
+	case err := <-failed:
+		t.Fatalf("the call: %v", err)
+	case result := <-started:
+		if result.Outcome != outbound.BeginStarted {
+			t.Fatalf("the call answered %s", result.Outcome)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call did not finish")
+	}
+	if got := statusOf(t, s, waiter); got != outbound.StatusPending {
+		t.Fatalf("the waiting call is %s", got)
+	}
+	if got := slotFor(t, s, waiter); got != slotBusy {
+		t.Fatalf("the slot is %s", got)
+	}
+	if _, live := capacityWaitLive(t, s, waiter); live {
+		t.Fatal("a wait that started before the slot was taken is still counted")
+	}
+	if _, _, wait := callGaugeOf(t, s); wait != 0 {
+		t.Fatalf("a voided wait reports %v seconds", wait)
+	}
+}
+
+// The start of a wait is the time the slot lock is held, not the start of the
+// transaction that waited for it. A mark written while this transaction was
+// waiting must not hide a wait that begins only after the slot is free and
+// the account is full. The recheck keeps that start.
+func TestACapacityWaitStartsUnderTheSlotLock(t *testing.T) {
+	s := setupTestDB(t)
+	_, waiter := admitCallTo(t, s, "U0001")
+	_, taker := admitCallTo(t, s, "U0001")
+	// The taker is claimed only once the waiter is paused. A claim now
+	// would lease both, and the taker's begin would not find its own.
+	exec(t, s, `UPDATE outbound_intents SET next_attempt_at = now() + interval '1 hour' WHERE id = $1`, taker)
+	waiterToken := claimCall(t, s, waiter)
+
+	entered, release := pauseBeforeTheSlot(t)
+	started, failed := goBegin(t, s, waiter, waiterToken, 1, release)
+	select {
+	case <-entered:
+	case err := <-failed:
+		t.Fatalf("the wait failed before the slot: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait never reached the slot")
+	}
+
+	exec(t, s, `UPDATE outbound_intents SET next_attempt_at = now() WHERE id = $1`, taker)
+	placed := placeCall(t, s, taker, callAccepted("CA-taker"))
+	endTheCall(t, s, placed.AttemptID, "CA-taker")
+	ageAttempts(t, s, taker, outbound.PhoneSlotWindow+time.Second)
+	if got := slotFor(t, s, waiter); got != slotFree {
+		t.Fatalf("the slot is %s after the call left the window", got)
+	}
+	holdTheAccount(t, s, "U0002", "CA-holder")
+	release()
+
+	var result outbound.BeginAttemptResult
+	select {
+	case err := <-failed:
+		t.Fatalf("the wait: %v", err)
+	case result = <-started:
+		if result.Outcome != outbound.BeginWaiting {
+			t.Fatalf("the wait answered %s", result.Outcome)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait did not finish")
+	}
+	first, ok := capacityWaitLive(t, s, waiter)
+	if !ok {
+		t.Fatal("a wait that began under the slot lock is not counted")
+	}
+	var ended time.Time
+	if err := s.db.QueryRow(`SELECT capacity_wait_ended_at FROM call_slots WHERE user_id = 'U0001'`).Scan(&ended); err != nil {
+		t.Fatal(err)
+	}
+	if !first.After(ended) {
+		t.Fatalf("the wait starts at %s, the slot was taken at %s", first, ended)
+	}
+
+	if got := beginAtCapacity(t, s, waiter, 1); got.Outcome != outbound.BeginWaiting {
+		t.Fatalf("the recheck answered %s", got.Outcome)
+	}
+	again, ok := capacityWaitLive(t, s, waiter)
+	if !ok || !again.Equal(first) {
+		t.Fatalf("the recheck moved the start from %s to %s", first, again)
 	}
 }

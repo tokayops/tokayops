@@ -60,6 +60,11 @@ var callSlotJoins = fmt.Sprintf(`
 const callSlotMayGo = `
 	AND call_slot.state IS DISTINCT FROM 'busy'`
 
+// beforeCallSlotLock is a test hook, called once a call's transaction is open
+// and before the person's slot is locked. now() is already frozen. The slot
+// is not held yet, so another call can still record a capacity wait.
+var beforeCallSlotLock func()
+
 // afterCallIntentLock is a test hook, called by the begin of a call once it
 // holds the commitment - and, by then, the slot and the group or the account.
 var afterCallIntentLock func()
@@ -93,6 +98,9 @@ func enterCallGateTx(ctx context.Context, tx *sql.Tx, intent outbound.Intent,
 
 	if capacity.AccountScope == "" || capacity.CPS < 1 || capacity.MaxConcurrent < 1 {
 		return nil, outboundContractf("call %s was prepared without its account's limits: %+v", intent.ID, capacity)
+	}
+	if beforeCallSlotLock != nil {
+		beforeCallSlotLock()
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO call_slots (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, intent.TargetRef); err != nil {
@@ -158,9 +166,14 @@ func takeCallSlotTx(ctx context.Context, tx *sql.Tx, gate *callGate, intent outb
 	// commitments. This call already holds its own. An earlier step that
 	// failed and stops the escalation holds its own and is waiting to lock
 	// this one. Updating those rows from here closes the cycle.
+	//
+	// clock_timestamp(), not now(). now() is the start of this transaction,
+	// and the slot was locked later. A wait recorded in between, by a
+	// transaction that started after this one and committed before the lock,
+	// would otherwise look newer than the mark.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE call_slots
-		SET owner_intent_id = $2, taken_at = now(), capacity_wait_ended_at = now()
+		SET owner_intent_id = $2, taken_at = now(), capacity_wait_ended_at = clock_timestamp()
 		WHERE user_id = $1`,
 		intent.TargetRef, intent.ID); err != nil {
 		return fmt.Errorf("take the call slot of %s: %w", intent.TargetRef, err)
@@ -184,6 +197,11 @@ func waitForCallTx(ctx context.Context, tx *sql.Tx, intentID string, after time.
 	// would lock a row this transaction must not wait for. The next time the
 	// account is full, that old start is replaced. A recheck of a start that
 	// is still live keeps it.
+	//
+	// A new start is clock_timestamp(), read in this statement under the slot
+	// lock taken before it. now() would be the start of a transaction that
+	// waited for the slot, and a mark written while it waited would hide a
+	// wait that began only once the slot was free again.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE outbound_intents
 		SET lease_token = NULL, locked_until = NULL, worker_id = NULL,
@@ -196,7 +214,7 @@ func waitForCallTx(ctx context.Context, tx *sql.Tx, intentID string, after time.
 		                  WHERE user_id = outbound_intents.target_ref),
 		                 '-infinity'::timestamptz)
 		          THEN capacity_wait_since
-		        ELSE now() END,
+		        ELSE clock_timestamp() END,
 		    updated_at = now()
 		WHERE id = $1`, intentID, after.Seconds(), capacityWait); err != nil {
 		return fmt.Errorf("send %s back to wait for its call: %w", intentID, err)

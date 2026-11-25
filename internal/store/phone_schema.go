@@ -38,13 +38,16 @@ import "fmt"
 // is a foreign key: users are never deleted, and retention deletes commitments
 // long after the window has closed - a slot whose owner is gone is free.
 //
-// capacity_wait_ended_at is the moment a call took the slot. A capacity wait
-// that started at or before that moment is over: the person is waiting for
-// the slot, not for the account, and a start left in place would be counted
-// again once the slot frees. The waiting commitments are not updated to say
-// so. One of them may be an earlier step of this escalation, already holding
-// its own row and waiting to lock the call that just took the slot, and
-// writing those rows here is the other half of that wait.
+// capacity_wait_ended_at is the moment a call took the slot, read after the
+// slot lock is held. A capacity wait that started at or before that moment is
+// over: the person is waiting for the slot, not for the account, and a start
+// left in place would be counted again once the slot frees. The waiting
+// commitments are not updated to say so. One of them may be an earlier step
+// of this escalation, already holding its own row and waiting to lock the
+// call that just took the slot, and writing those rows here is the other
+// half of that wait. Both this mark and a new capacity_wait_since are
+// clock_timestamp(): now() is the start of the transaction, and either
+// transaction may have been waiting to lock the slot since then.
 func (s *Store) applyPhoneSchema() error {
 	if _, err := s.db.Exec(`
 	CREATE TABLE IF NOT EXISTS user_contacts (
