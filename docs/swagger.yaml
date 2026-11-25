@@ -343,6 +343,19 @@ definitions:
       delivery:
         $ref: '#/definitions/model.OutboxDelivery'
     type: object
+  api.DeliveryEffectDTO:
+    properties:
+      attempt_id:
+        type: string
+      external_ref:
+        type: string
+      revoke_requested_at:
+        type: string
+      state:
+        type: string
+      updated_at:
+        type: string
+    type: object
   api.DeliveryEventDTO:
     properties:
       actor:
@@ -379,6 +392,10 @@ definitions:
         type: array
       delivery:
         $ref: '#/definitions/api.DeliveryDTO'
+      effects:
+        items:
+          $ref: '#/definitions/api.DeliveryEffectDTO'
+        type: array
       events:
         items:
           $ref: '#/definitions/api.DeliveryEventDTO'
@@ -1139,6 +1156,27 @@ definitions:
       users:
         items:
           $ref: '#/definitions/model.User'
+        type: array
+    type: object
+  api.callReachPerson:
+    properties:
+      reason:
+        type: string
+      user_id:
+        type: string
+    type: object
+  api.callReachRequest:
+    properties:
+      user_ids:
+        items:
+          type: string
+        type: array
+    type: object
+  api.callReachResponse:
+    properties:
+      people:
+        items:
+          $ref: '#/definitions/api.callReachPerson'
         type: array
     type: object
   model.Alert:
@@ -2530,6 +2568,42 @@ paths:
       summary: Get timeline for an alert group
       tags:
       - alert-groups
+  /api/v1/call-reachability:
+    post:
+      consumes:
+      - application/json
+      description: 'For each person, why a call would not reach them: no number, unverified,
+        or not covered. A missing Do Not Disturb check is not a reason. The answer
+        has no phone numbers.'
+      parameters:
+      - description: people
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/api.callReachRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.callReachResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/api.ErrorResponse'
+      summary: Who will not take a call
+      tags:
+      - phone
   /api/v1/deliveries:
     get:
       description: Commitments of every delivery family admitted in a period, newest
@@ -2604,9 +2678,10 @@ paths:
   /api/v1/deliveries/{id}:
     get:
       description: 'Everything the system knows about one commitment: what it is,
-        every attempt with its outcome, results that arrived late, and what happened
-        to it without a call - withdrawals, expiry, decisions. The id is the same
-        one the webhook routes call a delivery.'
+        every attempt with its outcome, results that arrived late, the external calls
+        those attempts made, and what happened to it without a call - withdrawals,
+        expiry, decisions. A revoke request the provider accepted is a separate fact
+        from the call''s state. The id is the same one the webhook routes call a delivery.'
       parameters:
       - description: Delivery ID
         in: path

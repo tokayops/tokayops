@@ -1176,6 +1176,58 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/call-reachability": {
+            "post": {
+                "description": "For each person, why a call would not reach them: no number, unverified, or not covered. A missing Do Not Disturb check is not a reason. The answer has no phone numbers.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "phone"
+                ],
+                "summary": "Who will not take a call",
+                "parameters": [
+                    {
+                        "description": "people",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.callReachRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.callReachResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/deliveries": {
             "get": {
                 "description": "Commitments of every delivery family admitted in a period, newest first. The period defaults to the last day by the server's clock; with only ` + "`" + `to` + "`" + `, it is the day before it. Unknown values of family, status and target_kind are rejected.",
@@ -1278,7 +1330,7 @@ const docTemplate = `{
         },
         "/api/v1/deliveries/{id}": {
             "get": {
-                "description": "Everything the system knows about one commitment: what it is, every attempt with its outcome, results that arrived late, and what happened to it without a call - withdrawals, expiry, decisions. The id is the same one the webhook routes call a delivery.",
+                "description": "Everything the system knows about one commitment: what it is, every attempt with its outcome, results that arrived late, the external calls those attempts made, and what happened to it without a call - withdrawals, expiry, decisions. A revoke request the provider accepted is a separate fact from the call's state. The id is the same one the webhook routes call a delivery.",
                 "produces": [
                     "application/json"
                 ],
@@ -4045,6 +4097,26 @@ const docTemplate = `{
                 }
             }
         },
+        "api.DeliveryEffectDTO": {
+            "type": "object",
+            "properties": {
+                "attempt_id": {
+                    "type": "string"
+                },
+                "external_ref": {
+                    "type": "string"
+                },
+                "revoke_requested_at": {
+                    "type": "string"
+                },
+                "state": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        },
         "api.DeliveryEventDTO": {
             "type": "object",
             "properties": {
@@ -4097,6 +4169,12 @@ const docTemplate = `{
                 },
                 "delivery": {
                     "$ref": "#/definitions/api.DeliveryDTO"
+                },
+                "effects": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.DeliveryEffectDTO"
+                    }
                 },
                 "events": {
                     "type": "array",
@@ -5190,6 +5268,39 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/model.User"
+                    }
+                }
+            }
+        },
+        "api.callReachPerson": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.callReachRequest": {
+            "type": "object",
+            "properties": {
+                "user_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "api.callReachResponse": {
+            "type": "object",
+            "properties": {
+                "people": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.callReachPerson"
                     }
                 }
             }
