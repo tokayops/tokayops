@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/tokayops/tokayops/internal/outbound"
+	"github.com/tokayops/tokayops/internal/outbound/keys"
 )
 
 // The clock on a call that is waiting for account capacity. It starts once,
@@ -19,6 +21,31 @@ func capacityWaitSince(t *testing.T, s *Store, intentID string) (time.Time, bool
 	if err := s.db.QueryRow(`SELECT capacity_wait_since FROM outbound_intents WHERE id = $1`,
 		intentID).Scan(&at); err != nil {
 		t.Fatalf("read the capacity wait of %s: %v", intentID, err)
+	}
+	if !at.Valid {
+		return time.Time{}, false
+	}
+	return at.Time, true
+}
+
+// capacityWaitLive is the wait the gauge counts. A start older than the
+// person's slot mark is over, even while the column still holds it: the call
+// that took the slot does not write the waiting commitments.
+func capacityWaitLive(t *testing.T, s *Store, intentID string) (time.Time, bool) {
+	t.Helper()
+	var at sql.NullTime
+	err := s.db.QueryRow(`
+		SELECT i.capacity_wait_since
+		FROM outbound_intents i
+		LEFT JOIN call_slots slot ON slot.user_id = i.target_ref
+		WHERE i.id = $1 AND i.status = 'pending'
+		  AND i.capacity_wait_since > COALESCE(slot.capacity_wait_ended_at, '-infinity'::timestamptz)`,
+		intentID).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false
+	}
+	if err != nil {
+		t.Fatalf("read the live capacity wait of %s: %v", intentID, err)
 	}
 	if !at.Valid {
 		return time.Time{}, false
@@ -85,8 +112,11 @@ func TestACapacityWaitStartsOnceAndStartsAgainAfterItWasCleared(t *testing.T) {
 	endTheCall(t, s, holderAttempt, "CA-holder")
 	_, covered := admitCallTo(t, s, "U0001")
 	placed := placeCall(t, s, covered, callAccepted("CA-covered"))
-	if _, still := capacityWaitSince(t, s, waiter); still {
-		t.Fatal("the call that took the slot left the waiter's start in place")
+	if _, still := capacityWaitLive(t, s, waiter); still {
+		t.Fatal("the call that took the slot left the waiter's wait running")
+	}
+	if _, _, wait := callGaugeOf(t, s); wait != 0 {
+		t.Fatalf("a voided wait reports %v seconds", wait)
 	}
 	if got := statusOf(t, s, waiter); got != outbound.StatusPending {
 		t.Fatalf("clearing the wait claimed the waiter: %s", got)
@@ -277,8 +307,143 @@ func TestTheCapacityGaugeIsTheAgeOfAPendingWait(t *testing.T) {
 		t.Fatalf("a wait of three minutes reports %v seconds", wait)
 	}
 
+	exec(t, s, `INSERT INTO call_slots (user_id, capacity_wait_ended_at)
+		VALUES ('U0001', now() - interval '1 minute')`)
+	if _, _, wait := callGaugeOf(t, s); wait != 0 {
+		t.Fatalf("a wait older than the slot's mark reports %v seconds", wait)
+	}
+	exec(t, s, `UPDATE outbound_intents
+		SET capacity_wait_since = now() - interval '30 seconds' WHERE id = $1`, id)
+	if _, _, wait := callGaugeOf(t, s); wait < 20 || wait > 40 {
+		t.Fatalf("a wait newer than the slot's mark reports %v seconds", wait)
+	}
+
 	exec(t, s, `UPDATE outbound_intents SET status = 'succeeded' WHERE id = $1`, id)
 	if _, _, wait := callGaugeOf(t, s); wait != 0 {
 		t.Fatalf("a wait on a call that has left pending reports %v seconds", wait)
+	}
+}
+
+// Taking the slot used to clear capacity_wait_since on every pending call to
+// the person. That update runs while this call already holds its own
+// commitment. An earlier step that failed and stops the escalation holds its
+// own commitment and is locking this one, to withdraw it. Each waits for the
+// other's row. The refusal rolls back with the deadlock, so the stop is lost.
+//
+// The slot records that the waits ended. The earlier step's row is not locked
+// by the call that took the slot, and both transactions commit.
+func TestTakingTheSlotDoesNotDeadlockWithAnEarlierStop(t *testing.T) {
+	s := setupTestDB(t)
+	previous := s.lockTimeout
+	s.lockTimeout = 10 * time.Second
+	t.Cleanup(func() {
+		s.lockTimeout = previous
+		afterCallIntentLock = nil
+	})
+
+	group := outboundGroup(t, s)
+	earlier := dmStep("U0001", 1, true)
+	later := dmStep("U0001", 2, false)
+	earlier.Provider, later.Provider = keys.ProviderPhone, keys.ProviderPhone
+	earlier.CompletionMode, later.CompletionMode = keys.CompletionOnProviderReceipt, keys.CompletionOnProviderReceipt
+	admitOne(t, s, group, earlier, later)
+	// A third call to the same person stays pending and is not part of the
+	// stop. Its start has to end when the slot is taken, without this test
+	// claiming it.
+	_, waiter := admitCallTo(t, s, "U0001")
+	exec(t, s, `UPDATE outbound_intents
+		SET capacity_wait_since = now() - interval '2 minutes',
+		    next_attempt_at = now() + interval '1 hour'
+		WHERE id = $1`, waiter)
+
+	var first, second, firstToken, secondToken string
+	for _, leased := range claimCalls(t, s) {
+		payload, err := keys.DecodeEscalationPayload(leased.Intent.PayloadSchemaVersion, leased.Intent.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if payload.Slot.Index == 1 {
+			first, firstToken = leased.Intent.ID, leased.LeaseToken
+		} else {
+			second, secondToken = leased.Intent.ID, leased.LeaseToken
+		}
+	}
+	if first == "" || second == "" {
+		t.Fatal("the claim did not return both calls")
+	}
+	exec(t, s, `UPDATE outbound_intents SET capacity_wait_since = now() - interval '1 minute' WHERE id = $1`, first)
+
+	locked, resume := make(chan struct{}), make(chan struct{})
+	afterCallIntentLock = func() {
+		close(locked)
+		<-resume
+	}
+
+	started := make(chan error, 1)
+	go func() {
+		_, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
+			IntentID: second, LeaseToken: secondToken, WorkerID: "worker-1",
+			Preparation: outbound.PreparationReady, BoundEndpoint: "+79161234567", BoundContext: testAccount,
+			Capacity: &outbound.CallCapacity{AccountScope: testAccount.AccountScope, CPS: 1000, MaxConcurrent: 10},
+		})
+		started <- err
+	}()
+
+	select {
+	case <-locked:
+	case err := <-started:
+		t.Fatalf("the later call finished before it held its commitment: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the later call never held its commitment")
+	}
+
+	refused := make(chan error, 1)
+	go func() {
+		_, err := s.BeginAttempt(context.Background(), outbound.BeginAttemptRequest{
+			IntentID: first, LeaseToken: firstToken, WorkerID: "worker-2",
+			Preparation: outbound.PreparationPermanent, ErrorClass: "binding_unusable",
+		})
+		refused <- err
+	}()
+
+	found := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		err := s.db.QueryRow(`SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%batch_id = $1%'
+			  AND query LIKE '%SET status = ''canceled''%'`).Scan(&n)
+		if err != nil {
+			close(resume)
+			t.Fatal(err)
+		}
+		if n > 0 {
+			found = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(resume)
+	if !found {
+		t.Error("the earlier step did not wait to lock the later call")
+	}
+
+	if err := <-started; err != nil {
+		t.Errorf("the later call: %v", err)
+	}
+	if err := <-refused; err != nil {
+		t.Errorf("the earlier step: %v", err)
+	}
+	if got := statusOf(t, s, first); got != outbound.StatusPermanentFailed {
+		t.Errorf("the earlier step is %s", got)
+	}
+	if got := statusOf(t, s, waiter); got != outbound.StatusPending {
+		t.Errorf("the waiting call is %s", got)
+	}
+	if _, live := capacityWaitLive(t, s, waiter); live {
+		t.Error("the waiting call is still counted after the slot was taken")
+	}
+	if _, _, wait := callGaugeOf(t, s); wait != 0 {
+		t.Errorf("a voided wait reports %v seconds", wait)
 	}
 }

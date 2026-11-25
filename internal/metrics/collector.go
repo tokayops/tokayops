@@ -92,7 +92,7 @@ var (
 	)
 	outboundCallCapacityWaitDesc = prometheus.NewDesc(
 		"outbound_call_capacity_wait_seconds",
-		"How long the oldest pending phone call has been waiting for account capacity, from capacity_wait_since. Zero when nobody is waiting.",
+		"How long the oldest pending phone call has been waiting for account capacity. Zero when nobody is waiting. A wait that ended because another call to that person took the slot is not counted.",
 		nil, nil,
 	)
 )

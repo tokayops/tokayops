@@ -154,23 +154,16 @@ func takeCallSlotTx(ctx context.Context, tx *sql.Tx, gate *callGate, intent outb
 	}); err != nil {
 		return fmt.Errorf("reserve the account's room for %s: %w", intent.ID, err)
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE call_slots SET owner_intent_id = $2, taken_at = now() WHERE user_id = $1`,
+	// The mark ends every capacity wait for this person without touching their
+	// commitments. This call already holds its own. An earlier step that
+	// failed and stops the escalation holds its own and is waiting to lock
+	// this one. Updating those rows from here closes the cycle.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE call_slots
+		SET owner_intent_id = $2, taken_at = now(), capacity_wait_ended_at = now()
+		WHERE user_id = $1`,
 		intent.TargetRef, intent.ID); err != nil {
 		return fmt.Errorf("take the call slot of %s: %w", intent.TargetRef, err)
-	}
-	// This call took the room, so it is not waiting for one. Neither is any
-	// other pending call to the same person: their slot is now held, and a
-	// date left on them would be counted again once the slot frees. They are
-	// not claimed. This commitment is still pending here, so the same
-	// statement covers it.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE outbound_intents
-		SET capacity_wait_since = NULL
-		WHERE provider = $1 AND target_ref = $2 AND status = 'pending'
-		  AND capacity_wait_since IS NOT NULL`,
-		keys.ProviderPhone, intent.TargetRef); err != nil {
-		return fmt.Errorf("end the capacity wait for calls to %s: %w", intent.TargetRef, err)
 	}
 	return nil
 }
@@ -186,13 +179,24 @@ func takeCallSlotTx(ctx context.Context, tx *sql.Tx, gate *callGate, intent outb
 // different wait. A lease taken while the slot was free can still arrive
 // here after somebody else took it, and that arrival ends the clock.
 func waitForCallTx(ctx context.Context, tx *sql.Tx, intentID string, after time.Duration, capacityWait bool) error {
+	// A start older than the slot's mark is not a wait any more: another call
+	// took the slot and left the column where it was, because clearing it
+	// would lock a row this transaction must not wait for. The next time the
+	// account is full, that old start is replaced. A recheck of a start that
+	// is still live keeps it.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE outbound_intents
 		SET lease_token = NULL, locked_until = NULL, worker_id = NULL,
 		    next_attempt_at = clock_timestamp() + make_interval(secs => $2),
 		    capacity_wait_since = CASE
-		        WHEN $3 THEN COALESCE(capacity_wait_since, now())
-		        ELSE NULL END,
+		        WHEN NOT $3 THEN NULL
+		        WHEN capacity_wait_since IS NOT NULL
+		             AND capacity_wait_since > COALESCE(
+		                 (SELECT capacity_wait_ended_at FROM call_slots
+		                  WHERE user_id = outbound_intents.target_ref),
+		                 '-infinity'::timestamptz)
+		          THEN capacity_wait_since
+		        ELSE now() END,
 		    updated_at = now()
 		WHERE id = $1`, intentID, after.Seconds(), capacityWait); err != nil {
 		return fmt.Errorf("send %s back to wait for its call: %w", intentID, err)
@@ -237,12 +241,16 @@ func (s *Store) readCallGauges(ctx context.Context) (overdue, unmatched int, cap
 
 	snapshotStep(13)
 	// Pending only. A row that has left pending is not waiting, even if a
-	// writer forgot to clear the column. Nobody waiting reports zero, so a
-	// wait that has ended stops ringing instead of keeping its last age.
+	// writer forgot to clear the column. A start at or before the person's
+	// slot mark is not waiting either: a call took the slot and ended those
+	// waits without writing the commitments. Nobody waiting reports zero, so
+	// a wait that has ended stops ringing instead of keeping its last age.
 	if err = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(capacity_wait_since))), 0)::double precision
-		FROM outbound_intents
-		WHERE provider = $1 AND status = 'pending' AND capacity_wait_since IS NOT NULL`,
+		SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(i.capacity_wait_since))), 0)::double precision
+		FROM outbound_intents i
+		LEFT JOIN call_slots slot ON slot.user_id = i.target_ref
+		WHERE i.provider = $1 AND i.status = 'pending' AND i.capacity_wait_since IS NOT NULL
+		  AND i.capacity_wait_since > COALESCE(slot.capacity_wait_ended_at, '-infinity'::timestamptz)`,
 		keys.ProviderPhone).Scan(&capacityWait); err != nil {
 		return 0, 0, 0, fmt.Errorf("call capacity wait query: %w", err)
 	}

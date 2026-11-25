@@ -34,9 +34,17 @@ import "fmt"
 // from the owner's commitment and its attempts each time (callSlotState), so
 // none of the many ways a commitment ends has to remember to give it back.
 // A row is made the first time a call to the person is begun, before anybody
-// owns it, so there is always a row to lock. Neither column is a foreign key:
-// users are never deleted, and retention deletes commitments long after the
-// window has closed - a slot whose owner is gone is free.
+// owns it, so there is always a row to lock. Neither of the owner's columns
+// is a foreign key: users are never deleted, and retention deletes commitments
+// long after the window has closed - a slot whose owner is gone is free.
+//
+// capacity_wait_ended_at is the moment a call took the slot. A capacity wait
+// that started at or before that moment is over: the person is waiting for
+// the slot, not for the account, and a start left in place would be counted
+// again once the slot frees. The waiting commitments are not updated to say
+// so. One of them may be an earlier step of this escalation, already holding
+// its own row and waiting to lock the call that just took the slot, and
+// writing those rows here is the other half of that wait.
 func (s *Store) applyPhoneSchema() error {
 	if _, err := s.db.Exec(`
 	CREATE TABLE IF NOT EXISTS user_contacts (
@@ -96,12 +104,20 @@ func (s *Store) applyPhoneSchema() error {
 		ON call_reservations (attempt_id) WHERE attempt_id IS NOT NULL;
 
 	CREATE TABLE IF NOT EXISTS call_slots (
-		user_id         TEXT PRIMARY KEY,
-		owner_intent_id TEXT,
-		taken_at        TIMESTAMPTZ
+		user_id                TEXT PRIMARY KEY,
+		owner_intent_id        TEXT,
+		taken_at               TIMESTAMPTZ,
+		capacity_wait_ended_at TIMESTAMPTZ
 	);
 	`); err != nil {
 		return fmt.Errorf("build the phone tables: %w", err)
+	}
+	// A table created before the column existed does not grow it from the
+	// CREATE above. The mark has to be there before a second call can take
+	// the slot, and startup is the only migration there is.
+	if _, err := s.db.Exec(`
+		ALTER TABLE call_slots ADD COLUMN IF NOT EXISTS capacity_wait_ended_at TIMESTAMPTZ`); err != nil {
+		return fmt.Errorf("add the capacity-wait mark to the call slot: %w", err)
 	}
 	return nil
 }
