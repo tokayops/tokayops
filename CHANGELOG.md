@@ -9,6 +9,76 @@ Each release converts to the Apache License 2.0 two years after it ships, per
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+Converts to Apache-2.0 on 2028-12-11.
+
+### Security
+
+- **An API token can no longer act on the routes reserved for a signed-in
+  session.** Changing the profile, linking or unlinking Slack and Telegram, and
+  listing, creating or revoking API tokens answered an API token with 403 and
+  then did what was asked anyway. The refusal now stops the request.
+- **Go 1.26.12, echo 4.16.6, `x/net` 0.65.0 and `go-jose` 4.1.9**, with the
+  `x/` modules they need brought up with them, for the vulnerabilities the
+  weekly scan reported: among them Echo's rejected WebSocket upgrades that
+  bypassed route-level access controls, and the standard library's `net/http`,
+  `crypto/tls`, `crypto/x509` and `html/template` fixes.
+
+### Upgrade notes
+
+- **Startup adds the phone tables, the tables a call waits in, the call slot,
+  and columns on `outbound_intents`.** The tables are
+  `user_contacts`, `phone_dnd_checks`, `phone_calls_log`, `call_capacity`,
+  `call_reservations`, `call_slots`, `outbound_effects` and
+  `outbound_provider_events`; one of the columns is `capacity_wait_since`.
+  There is no manual SQL. Take a database snapshot
+  before the upgrade. Downgrading is not supported; restore that snapshot.
+- **Slack stays one outbound integration per install. Twilio may be several,**
+  each with its own sender number and its own coverage. Every start drops and
+  rebuilds `idx_integrations_type_outbound`: one outbound integration per type,
+  except `generic_webhook` and `twilio`. An instance still on 0.3.0 rebuilds
+  that index without the Twilio exception and refuses to start once two Twilio
+  rows exist. Stop every instance that is still on 0.3.0 before a second
+  Twilio integration is created.
+- **An existing escalation policy does not start calling by itself.** A call
+  is placed when the policy has a Phone Call step and a Twilio integration
+  exists.
+
+### Added
+
+- **Phone calls through Twilio.** A Phone Call step rings a verified number.
+  A rate above one call per second needs an approved Twilio Business Profile,
+  call outcomes need a public `TOKAY_SELF_URL`, and each person connects their
+  phone from the profile. See the README.
+- Four warning rules for calls, in `deploy/prometheus/tokayops.rules.yml`:
+  `CallReceiptStuck`, `CallEventsUnmatched`, `CallCapacityWaiting` and
+  `CallRevokeFailing`. An installation that copied the rules beside Prometheus
+  copies the new file to get them.
+- **A shift can be handed to another L1 group now.** The review step before a
+  schedule change is saved has "On duty from now": the person on duty stays,
+  or the current L1 slot goes to another group. The choice is not stored - it
+  moves the rotation's start to this moment, and the next handoff follows the
+  new order.
+- **A dashboard or a runbook opens from an alert.** The address is the alert's
+  first non-empty `dashboard`, `dashboard_url`, `runbook` or `runbook_url`
+  annotation, or `dashboard` or `dashboard_url` label. It is a badge beside the
+  alert's state in the alert group view, and the Slack thread and the Telegram
+  card link the same addresses. Only an `http` or `https` address is used.
+  Alerts in a group now read firing first, then stale, then resolved.
+
+### Fixed
+
+- **The calendar shows a handoff in the schedule's zone.** An ongoing shift was
+  clipped to the moment the calendar opened and drawn as if the person had come
+  on duty then, on the handoff day itself. The label is now the part of the
+  shift that falls on the day, and with no zone chosen the calendar uses the
+  schedule's own zone.
+- **A deep link survives signing in.** The route opened before login is kept
+  and restored afterwards, including through the OIDC round trip. Only a route
+  this UI serves is accepted.
+- A new policy step starts with a provider that can send a direct message.
+
 ## [0.3.0] - 2026-09-25
 
 Converts to Apache-2.0 on 2028-09-25.
@@ -667,7 +737,8 @@ what the first supported version contains rather than what changed in it.
   move under you on the next release, or pin the image digest listed with this
   release for a reference that cannot move at all.
 
-[Unreleased]: https://github.com/tokayops/tokayops/compare/v0.3.0...develop
+[Unreleased]: https://github.com/tokayops/tokayops/compare/v0.4.0...develop
+[0.4.0]: https://github.com/tokayops/tokayops/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tokayops/tokayops/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tokayops/tokayops/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tokayops/tokayops/releases/tag/v0.1.0

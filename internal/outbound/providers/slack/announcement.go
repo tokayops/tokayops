@@ -24,7 +24,7 @@ import (
 // differ exactly where it matters - the shift began at 11:00 and the stand-in's
 // assignment starts at 14:00 - and the two kinds differ in their first line:
 // one says you came on call, the other that you joined a shift in progress.
-func announcement(payload keys.HandoffPayloadV1) string {
+func announcement(payload keys.HandoffPayloadV2) string {
 	at := func(t time.Time) string { return displayed(t, payload.Timezone) }
 
 	// The team name is free text and it sits in a code span, which is the same
@@ -40,11 +40,19 @@ func announcement(payload keys.HandoffPayloadV1) string {
 			team)
 	}
 
-	return headline +
+	text := headline +
 		fmt.Sprintf(":clock1: Rotation shift started:         %s\n", at(payload.GridSlotStart)) +
 		fmt.Sprintf(":clock1: Your assignment effective from: %s\n", at(payload.AssignmentStart)) +
 		fmt.Sprintf(":clock4: Assignment ends:                %s\n", at(payload.AssignmentEnd)) +
 		"\n_Assignment end is current as of now and may change if the schedule is modified._"
+	// The call fact is this package's own words, the same words Telegram
+	// writes. It is added only when the payload carries a reason. An empty
+	// reason, including a schema 1 announcement read into this shape, says
+	// nothing.
+	if sentence := keys.CallUnreachableSentence(payload.CallReason); sentence != "" {
+		text += "\n\n" + sentence
+	}
+	return text
 }
 
 // displayed prints an instant in the zone the announcement was written for.

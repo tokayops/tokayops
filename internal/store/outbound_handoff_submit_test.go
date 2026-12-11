@@ -247,6 +247,94 @@ func TestARepeatedAnnouncementIsTheSameAnnouncement(t *testing.T) {
 	}
 }
 
+// announcedWithCallReason is one shift change carrying one call fact.
+//
+// The fact is part of the fingerprint and not of the commitment key, so a
+// repeat with the same fact is the same announcement and a repeat with
+// another fact is a conflict under the same claim.
+func announcedWithCallReason(t *testing.T, schedule string, slot time.Time, reason string) outbound.Batch {
+	t.Helper()
+	slot = slot.UTC()
+	occurrence := handoffOccurrence(schedule)
+	occurrence.AssignmentStart = slot
+	admission, err := keys.HandoffBatch{
+		Occurrence:         occurrence,
+		TeamName:           "Backend",
+		Timezone:           "UTC",
+		GridSlotStart:      slot,
+		AssignmentEnd:      slot.Add(8 * time.Hour),
+		MaxAge:             time.Hour,
+		GrammarVersion:     keys.GrammarV1,
+		FingerprintVersion: keys.CurrentBatchFingerprintVersion(),
+		Recipients:         []keys.HandoffRecipient{announceTo("slack", "u-alice")},
+		CallReach:          map[string]string{"u-alice": reason},
+	}.Admit()
+	if err != nil {
+		t.Fatalf("build the admission: %v", err)
+	}
+	return outbound.Batch{
+		Admission: admission,
+		Context:   outbound.AnnouncingShiftChange(),
+		Actor:     outbound.ActorNotifier,
+	}
+}
+
+// TestTheSameCallReasonIsTheSameAnnouncement. A producer that lost the reply
+// and asks again, with the fact it took the first time, is told the work
+// exists.
+func TestTheSameCallReasonIsTheSameAnnouncement(t *testing.T) {
+	s := setupTestDB(t)
+	seedUsers(t, s, "u-alice")
+
+	slot := time.Now().Add(time.Hour).UTC()
+	first := mustSubmit(t, s, announcedWithCallReason(t, "sched-reason", slot, keys.CallReasonNoNumber))
+	if first.Outcome != outbound.SubmitCreated {
+		t.Fatalf("the announcement was %q", first.Outcome)
+	}
+	var schema int
+	var reason string
+	if err := s.db.QueryRow(`
+		SELECT payload_schema_version, payload->>'call_reason'
+		FROM outbound_intents WHERE id = $1`, first.IntentIDs[0]).
+		Scan(&schema, &reason); err != nil {
+		t.Fatalf("read the payload: %v", err)
+	}
+	if schema != 2 || reason != keys.CallReasonNoNumber {
+		t.Fatalf("stored schema %d reason %q", schema, reason)
+	}
+
+	repeat := mustSubmit(t, s, announcedWithCallReason(t, "sched-reason", slot, keys.CallReasonNoNumber))
+	if repeat.Outcome != outbound.SubmitExisting || repeat.BatchID != first.BatchID {
+		t.Fatalf("the repeat answered %q under %q, the work is %q",
+			repeat.Outcome, repeat.BatchID, first.BatchID)
+	}
+}
+
+// TestAnotherCallReasonConflicts. The occurrence is the same claim. The
+// reason is part of what was promised, so a different one does not become a
+// second announcement and does not replace the first.
+func TestAnotherCallReasonConflicts(t *testing.T) {
+	s := setupTestDB(t)
+	seedUsers(t, s, "u-alice")
+
+	slot := time.Now().Add(time.Hour).UTC()
+	first := mustSubmit(t, s, announcedWithCallReason(t, "sched-reason", slot, keys.CallReasonNoNumber))
+	repeat := mustSubmit(t, s, announcedWithCallReason(t, "sched-reason", slot, keys.CallReasonUnverified))
+	if repeat.Outcome != outbound.SubmitConflict || repeat.BatchID != first.BatchID {
+		t.Fatalf("the repeat answered %q under %q, the claim is %q",
+			repeat.Outcome, repeat.BatchID, first.BatchID)
+	}
+	var reason string
+	if err := s.db.QueryRow(`
+		SELECT payload->>'call_reason' FROM outbound_intents WHERE id = $1`,
+		first.IntentIDs[0]).Scan(&reason); err != nil {
+		t.Fatalf("read the payload: %v", err)
+	}
+	if reason != keys.CallReasonNoNumber {
+		t.Fatalf("the stored call fact is %q; the later one replaced it", reason)
+	}
+}
+
 // TestARepeatedAnnouncementToNobodyIsAlsoTheSameAnnouncement.
 //
 // The claim with nothing under it, which is the one a repeat could most easily

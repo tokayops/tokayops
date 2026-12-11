@@ -99,12 +99,31 @@ func NewNotifier(st notifierStore, oncall onCallLister, catalog providerLookup,
 	interval time.Duration) *Notifier {
 
 	return &Notifier{
-		store:         st,
-		oncall:        oncall,
-		build:         announcementBuilder{identities: st, providers: catalog},
+		store:  st,
+		oncall: oncall,
+		build: announcementBuilder{
+			identities: st, providers: catalog, calls: callFactsFrom(st),
+		},
 		checkInterval: interval,
 		cache:         make(map[string]composition),
 	}
+}
+
+// callFactsFrom snapshots the phone fact when the store can answer it.
+//
+// The process store can. A double that only implements the notifier's own
+// three methods cannot, and its announcements stay on schema 1, which is
+// what those tests were admitted as. A store that can answer and is not
+// asked would send the shift change with no line.
+func callFactsFrom(st notifierStore) callFacts {
+	src, ok := st.(interface {
+		PhoneContacts(context.Context, []string) (map[string]*model.PhoneContact, error)
+		GetIntegrationsByType(model.IntegrationType) ([]*model.Integration, error)
+	})
+	if !ok {
+		return nil
+	}
+	return phoneSnapshot{contacts: src, integrations: src}
 }
 
 // Run starts the background detection loop.

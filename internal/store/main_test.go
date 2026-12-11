@@ -73,7 +73,12 @@ func setupTestDB(t *testing.T) *Store {
 	// Truncate all tables to ensure clean state
 	// Order matters due to foreign keys if CASCADE is not used (but we use CASCADE here for safety)
 	tables := []string{
+		"call_slots",
+		"call_reservations",
+		"call_capacity",
 		"outbound_intent_events",
+		"outbound_provider_events",
+		"outbound_effects",
 		"outbound_attempt_observations",
 		"outbound_attempts",
 		"outbound_intents",

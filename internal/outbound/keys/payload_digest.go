@@ -30,7 +30,11 @@ func KnowsPayloadSchema(kind Kind, schemaVersion int) bool {
 		return schemaVersion == EscalationPayloadV1{}.SchemaVersion() ||
 			schemaVersion == EscalationPayloadV2{}.SchemaVersion()
 	case KindHandoff:
-		return schemaVersion == HandoffPayloadV1{}.SchemaVersion()
+		// Version 1 rows are announcements admitted before the call fact.
+		// Version 2 is what this build writes when it has taken that fact,
+		// and both channels draw it.
+		return schemaVersion == HandoffPayloadV1{}.SchemaVersion() ||
+			schemaVersion == HandoffPayloadV2{}.SchemaVersion()
 	case KindWebhookEvent, KindWebhookReplay:
 		return schemaVersion == WebhookPayloadV1{}.SchemaVersion()
 	default:
@@ -119,11 +123,26 @@ func decodePayload(kind Kind, schemaVersion int, raw []byte) (Payload, error) {
 				schemaVersion)
 		}
 	case KindHandoff:
-		decoded, err := DecodeHandoffPayloadV1(schemaVersion, raw)
-		if err != nil {
-			return nil, err
+		// By the row's OWN schema, never the neutral reader: the digest was
+		// taken over the encoder of the version admitted, and a version 1 row
+		// read as version 2 would digest differently and fail every attempt.
+		switch schemaVersion {
+		case HandoffPayloadV1{}.SchemaVersion():
+			decoded, err := DecodeHandoffPayloadV1(schemaVersion, raw)
+			if err != nil {
+				return nil, err
+			}
+			return decoded, nil
+		case HandoffPayloadV2{}.SchemaVersion():
+			decoded, err := DecodeHandoffPayloadV2(schemaVersion, raw)
+			if err != nil {
+				return nil, err
+			}
+			return decoded, nil
+		default:
+			return nil, contractf("payload schema %d is not one this build canonicalises",
+				schemaVersion)
 		}
-		return decoded, nil
 	case KindWebhookEvent, KindWebhookReplay:
 		decoded, err := DecodeWebhookPayloadV1(schemaVersion, raw)
 		if err != nil {

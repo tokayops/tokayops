@@ -803,10 +803,17 @@ func (s *Store) buildSchema() error {
 	ALTER TABLE integrations ADD COLUMN IF NOT EXISTS scope TEXT;
 	ALTER TABLE integrations ADD COLUMN IF NOT EXISTS team_id TEXT REFERENCES teams(id);
 
-	-- Rebuild unique index: exclude generic_webhook from single-outbound constraint
+	-- Rebuild unique index: one outbound integration per type, except the
+	-- types that come in several. generic_webhook is one per subscriber; twilio
+	-- is one per sender number and coverage, and an operator with a cheap
+	-- local carrier and a worldwide one has two.
+	--
+	-- The exception list lives HERE, in the rebuild every start runs. A later
+	-- phase that widened it would never be reached: with two twilio rows in
+	-- the table, this CREATE fails first.
 	DROP INDEX IF EXISTS idx_integrations_type_outbound;
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_integrations_type_outbound
-		ON integrations (type) WHERE direction = 'outbound' AND type <> 'generic_webhook';
+		ON integrations (type) WHERE direction = 'outbound' AND type NOT IN ('generic_webhook', 'twilio');
 
 	-- CHECK: generic_webhook requires scope; others must have scope=NULL
 	ALTER TABLE integrations DROP CONSTRAINT IF EXISTS chk_webhook_scope;
@@ -905,6 +912,12 @@ func (s *Store) buildSchema() error {
 		team_id    TEXT,
 		deleted_at TIMESTAMPTZ NOT NULL DEFAULT now()
 	)`); err != nil {
+		return err
+	}
+
+	// A person's phone and the limiter in front of the provider account. After
+	// integrations, which a contact's pinned provider references.
+	if err := s.applyPhoneSchema(); err != nil {
 		return err
 	}
 
@@ -2675,16 +2688,19 @@ var snapshotSteps = []struct {
 	name  string
 	table string
 }{
-	{"active alert groups", "alert_groups"},            // 1
-	{"alert groups by status", "alert_groups"},         // 2
-	{"teams without on-call", "teams"},                 // 3
-	{"teams with permanent on-call", "schedules"},      // 4
-	{"teams without policy", "teams"},                  // 5
-	{"outbox events by status", "event_outbox"},        // 6
-	{"outbound intents by status", "outbound_intents"}, // 7
-	{"outbound queue lateness", "outbound_intents"},    // 8
-	{"outbound cards behind", "outbound_intents"},      // 9
-	{"no-targets admissions", "outbound_batches"},      // 10
+	{"active alert groups", "alert_groups"},                   // 1
+	{"alert groups by status", "alert_groups"},                // 2
+	{"teams without on-call", "teams"},                        // 3
+	{"teams with permanent on-call", "schedules"},             // 4
+	{"teams without policy", "teams"},                         // 5
+	{"outbox events by status", "event_outbox"},               // 6
+	{"outbound intents by status", "outbound_intents"},        // 7
+	{"outbound queue lateness", "outbound_intents"},           // 8
+	{"outbound cards behind", "outbound_intents"},             // 9
+	{"no-targets admissions", "outbound_batches"},             // 10
+	{"call receipt overdue", "outbound_intents"},              // 11
+	{"unmatched provider events", "outbound_provider_events"}, // 12
+	{"call capacity wait", "outbound_intents"},                // 13
 }
 
 func snapshotStep(step int) {
@@ -2869,9 +2885,9 @@ func (s *Store) GetMetricsSnapshot(ctx context.Context) (*model.MetricsSnapshot,
 		SELECT due.delivery_family,
 		       COALESCE(EXTRACT(EPOCH FROM (now() - MIN(due.next_attempt_at)
 		           FILTER (WHERE due.status = 'pending' AND due.next_attempt_at <= now()
-		                   `+satelliteMayGo+dmMayGo+`))), 0)::double precision
+		                   `+satelliteMayGo+dmMayGo+callSlotMayGo+`))), 0)::double precision
 		FROM outbound_intents due
-		`+satelliteJoins+dmJoins+`
+		`+satelliteJoins+dmJoins+callSlotJoins+`
 		GROUP BY due.delivery_family`)
 	if err != nil {
 		return nil, fmt.Errorf("outbound queue lateness query: %w", err)
@@ -2939,6 +2955,18 @@ func (s *Store) GetMetricsSnapshot(ctx context.Context) (*model.MetricsSnapshot,
 				model.OutboundFamilyCount{Family: family})
 		}
 	}
+
+	// 11-13. Phone calls past their receipt deadline, unmatched provider
+	// events old enough to have missed their attempt, and how long a pending
+	// call has been waiting for account capacity. Zero when there is nothing
+	// to say, so a cleared wait stops ringing.
+	overdue, unmatched, capacityWait, err := s.readCallGauges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap.OutboundCallReceiptOverdue = overdue
+	snap.OutboundCallEventsUnmatched = unmatched
+	snap.OutboundCallCapacityWaitSeconds = capacityWait
 
 	return snap, nil
 }

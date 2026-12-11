@@ -1810,6 +1810,31 @@ body::before {
 }
 
 /* Alerts List */
+.alert-header-marks {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+
+.alert-review-link {
+    color: var(--accent-primary);
+    font-size: 0.8125rem;
+    text-decoration: none;
+}
+
+.alert-header-marks .alert-review-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border: 1px solid var(--accent-primary);
+    border-radius: var(--radius-sm);
+    font-size: 0.7rem;
+    font-weight: 500;
+    line-height: inherit;
+    white-space: nowrap;
+}
+
 .alerts-list {
     display: flex;
     flex-direction: column;
@@ -4493,6 +4518,55 @@ body::before {
     color: var(--text-muted);
 }
 
+/* The choice of who takes the shift sits above the preview it changes, set
+   as a heading and two plain rows so it reads as a question, not a form. */
+.handoff-choice {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    margin: 0 0 var(--space-lg);
+    padding: 0;
+    border: 0;
+    min-width: 0;
+}
+
+.handoff-choice legend {
+    padding: 0;
+    margin-bottom: var(--space-sm);
+}
+
+.handoff-option {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    padding: var(--space-sm) var(--space-md);
+    border-radius: var(--radius-sm);
+    font-size: 0.875rem;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.handoff-option:has(input:checked) {
+    background: var(--bg-tertiary);
+}
+
+.handoff-option input[type="radio"] {
+    margin: 0;
+    accent-color: var(--accent-primary);
+}
+
+.handoff-group-select {
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px 8px;
+    font: inherit;
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+}
+
 /* The caveat is a footnote about the answer above it, and it is set as one:
    quieter than what it qualifies, and separated by a rule so it does not read
    as another shift. */
@@ -5987,6 +6061,29 @@ body::before {
     color: var(--status-acknowledged);
     width: 18px;
     height: 18px;
+}
+
+/* display:flex on the alert box beats the user-agent [hidden] rule. */
+.policy-call-warnings[hidden],
+.call-reach-line[hidden] {
+    display: none;
+}
+
+.policy-call-warnings {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+}
+
+.call-reach-line {
+    margin: 12px 0 0;
+    font-size: 0.9rem;
+    color: var(--text-muted);
+}
+
+.call-reach-line.policy-builder-alert {
+    margin-bottom: 0;
+    color: inherit;
 }
 
 /* Policy Meta Section */

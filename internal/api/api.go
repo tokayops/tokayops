@@ -17,6 +17,7 @@ import (
 	"github.com/tokayops/tokayops/internal/auth"
 	"github.com/tokayops/tokayops/internal/erasure"
 	"github.com/tokayops/tokayops/internal/model"
+	"github.com/tokayops/tokayops/internal/outbound"
 	"github.com/tokayops/tokayops/internal/rbac"
 	"github.com/tokayops/tokayops/internal/scheduleconfig"
 	"github.com/tokayops/tokayops/internal/schedulerender"
@@ -46,7 +47,7 @@ type TelegramAPI interface {
 type API struct {
 	store            store.StoreInterface
 	agService        *alertgroup.Service
-	oidcProvider     *auth.OIDCProvider
+	oidcProvider     oidcLogin
 	rbac             *rbac.Checker
 	slack            SlackMessenger
 	integrationCache *store.IntegrationCache
@@ -56,6 +57,10 @@ type API struct {
 	selfURL          string                     // TokayOps base URL for manifest generation
 	providerCaps     ProviderCapabilitiesLookup // capability registry view (read-only)
 	telegram         TelegramAPI                // optional, nil = telegram interactivity disabled
+	phone            PhoneStore                 // optional, nil = phone routes answer 503
+	phoneCaller      PhoneCaller
+	callEvents       CallEvents // optional, nil = the call callback answers 503
+	callTranslators  map[string]outbound.EffectTranslator
 
 	// Schedule configuration is deliberately NOT reached through
 	// store.StoreInterface. The revision model is not mirrored into MockStore,
@@ -76,10 +81,16 @@ type API struct {
 // handlers (policy validation falls back to taxonomy-only checks) but the
 // production wiring in main.go always supplies it.
 func NewAPI(s store.StoreInterface, oidc *auth.OIDCProvider, slack SlackMessenger, cache *store.IntegrationCache, selfURL string, providerCaps ProviderCapabilitiesLookup) *API {
+	// Keep a nil provider as a nil interface. A typed nil passes the interface
+	// check, and every "OIDC is off" branch then calls through it.
+	var provider oidcLogin
+	if oidc != nil {
+		provider = oidc
+	}
 	api := &API{
 		store:            s,
 		agService:        alertgroup.NewService(s),
-		oidcProvider:     oidc,
+		oidcProvider:     provider,
 		rbac:             rbac.NewChecker(s),
 		slack:            slack,
 		integrationCache: cache,
@@ -174,6 +185,16 @@ func (a *API) RegisterRoutes(e *echo.Echo) {
 	// Telegram Binding Routes (deep-link, not OTP)
 	authGroup.POST("/me/telegram/link", a.AuthMiddleware(a.RequestTelegramLink))
 	authGroup.DELETE("/me/telegram", a.AuthMiddleware(a.UnbindTelegram))
+	// Phone: the number, the call that verifies it, and the Do Not Disturb checks
+	authGroup.GET("/me/phone", a.AuthMiddleware(a.GetMyPhone))
+	authGroup.PUT("/me/phone", a.AuthMiddleware(a.SetMyPhone))
+	authGroup.DELETE("/me/phone", a.AuthMiddleware(a.DeleteMyPhone))
+	authGroup.POST("/me/phone/verify-call", a.AuthMiddleware(a.RequestPhoneCode))
+	authGroup.POST("/me/phone/confirm", a.AuthMiddleware(a.ConfirmMyPhone))
+	authGroup.PUT("/me/phone/pin", a.AuthMiddleware(a.PinMyPhoneProvider))
+	authGroup.POST("/me/phone/dnd-check", a.AuthMiddleware(a.RequestPhoneTestCall))
+	authGroup.POST("/me/phone/dnd-confirm", a.AuthMiddleware(a.ConfirmPhoneTestCall))
+	authGroup.GET("/me/phone/vcard", a.AuthMiddleware(a.GetMyPhoneVCard))
 
 	// OIDC Routes (Public)
 	authGroup.GET("/oidc/config", a.OIDCConfig)
@@ -270,6 +291,10 @@ func (a *API) RegisterRoutes(e *echo.Echo) {
 	// Providers: read-only capability discovery for the policy editor.
 	v1.GET("/providers", a.ListProviders)
 
+	// Who, of the people a schedule or a policy names, will not take a call.
+	// Session only: an API token does not read this. The handler refuses it.
+	v1.POST("/call-reachability", a.CallReachability)
+
 	// Escalation Policies (Phase 4)
 	v1.GET("/policies", a.ListPolicies, a.Require(rbac.ActionPolicyList, ScopeGlobal()))
 	v1.GET("/policies/:id", a.GetPolicy, a.Require(rbac.ActionPolicyView, ScopeFromResource("policy", "id")))
@@ -299,6 +324,10 @@ func (a *API) RegisterRoutes(e *echo.Echo) {
 
 	// Telegram webhook (Public - no AuthMiddleware, uses X-Telegram-Bot-Api-Secret-Token verification)
 	e.POST("/telegram/webhook", a.HandleTelegramWebhook, a.TelegramSecretMiddleware)
+
+	// Twilio call progress (Public - no AuthMiddleware, checked by the
+	// signature of the account the call was placed on)
+	e.POST("/twilio/voice/status", a.HandleTwilioCallStatus)
 }
 
 // AlertGroupListResponse represents a list of alert groups.

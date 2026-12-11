@@ -23,7 +23,7 @@ import (
 // HTML, like the card: the team name is somebody's free text and it goes inside
 // a tag, so it is escaped. Sent as plain text instead, the name would be safe
 // and the emphasis would be literal angle brackets.
-func announcement(payload keys.HandoffPayloadV1) string {
+func announcement(payload keys.HandoffPayloadV2) string {
 	at := func(t time.Time) string { return displayed(t, payload.Timezone) }
 	team := escapedTeamName(payload.TeamName)
 
@@ -33,11 +33,19 @@ func announcement(payload keys.HandoffPayloadV1) string {
 			"➕ You have been added to the on-call shift in progress for team <b>%s</b>.\n\n", team)
 	}
 
-	return headline +
+	text := headline +
 		fmt.Sprintf("🕐 Rotation shift started: %s\n", at(payload.GridSlotStart)) +
 		fmt.Sprintf("🕐 Your assignment effective from: %s\n", at(payload.AssignmentStart)) +
 		fmt.Sprintf("🕓 Assignment ends: %s\n", at(payload.AssignmentEnd)) +
 		"\n<i>Assignment end is current as of now and may change if the schedule is modified.</i>"
+	// The call fact is this package's own words, the same words Slack writes,
+	// and they contain nothing a person typed. Added only when the payload
+	// carries a reason. An empty reason, including a schema 1 announcement
+	// read into this shape, says nothing.
+	if sentence := keys.CallUnreachableSentence(payload.CallReason); sentence != "" {
+		text += "\n\n" + sentence
+	}
+	return text
 }
 
 // displayed prints an instant in the zone the announcement was written for.

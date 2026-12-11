@@ -70,6 +70,11 @@ const (
 
 	// TriggerOperator is a person deciding what a stuck commitment should do.
 	TriggerOperator Trigger = "operator"
+
+	// TriggerVerdict is what the provider has said, added up: the effects of a
+	// commitment whose acceptance only meant "queued" have settled, or have
+	// not, or the wait for them is over.
+	TriggerVerdict Trigger = "verdict"
 )
 
 // Decision is what an operator chose.
@@ -96,15 +101,19 @@ func Decisions() []Decision {
 type TimelineKind string
 
 const (
-	TimelineNone             TimelineKind = ""
-	TimelineSent             TimelineKind = "sent"
-	TimelineDelivered        TimelineKind = "delivered"
-	TimelineAssumedAccepted  TimelineKind = "assumed_accepted"
-	TimelineFailed           TimelineKind = "failed"
-	TimelineExpired          TimelineKind = "expired"
-	TimelineCanceled         TimelineKind = "canceled"
-	TimelineSentAlongsideAck TimelineKind = "sent_alongside_cancel"
-	TimelineLeaseLost        TimelineKind = "lease_lost"
+	TimelineNone              TimelineKind = ""
+	TimelineSent              TimelineKind = "sent"
+	TimelineProviderConfirmed TimelineKind = "provider_confirmed"
+	TimelineHandedOver        TimelineKind = "handed_over"
+	TimelineNotPlaced         TimelineKind = "not_placed"
+	TimelineNoContact         TimelineKind = "no_contact"
+	TimelineCoalesced         TimelineKind = "coalesced"
+	TimelineAssumedAccepted   TimelineKind = "assumed_accepted"
+	TimelineFailed            TimelineKind = "failed"
+	TimelineExpired           TimelineKind = "expired"
+	TimelineCanceled          TimelineKind = "canceled"
+	TimelineSentAlongsideAck  TimelineKind = "sent_alongside_cancel"
+	TimelineLeaseLost         TimelineKind = "lease_lost"
 )
 
 // Input is everything a transition can depend on.
@@ -138,6 +147,16 @@ type Input struct {
 
 	// Expired says the commitment's own deadline has passed, as of now.
 	Expired bool
+
+	// Verdict is the effects of the commitment added up, for TriggerVerdict.
+	Verdict Verdict
+
+	// DoubtInGeneration says an earlier call of the current generation may
+	// still be ringing: it is known and has not ended, or its request ended in
+	// doubt and nothing has named what it made. Read by the store from the
+	// same facts as the verdict. It decides what a refusal of a call means: a
+	// refused repeat proves only that IT placed nothing.
+	DoubtInGeneration bool
 
 	// Decision, and the facts its guards need, for TriggerOperator.
 	Decision              Decision
@@ -177,6 +196,14 @@ type Effects struct {
 	RecordDuplicateRisk bool
 	RaiseFailureSignal  bool
 
+	// AwaitReceipt starts, or goes on with, the wait for the provider's word:
+	// when to ask next, and - once per generation - when to stop asking.
+	AwaitReceipt bool
+
+	// WithdrawObligation records that what the commitment was for no longer
+	// needs doing, while the effect it made may still be under way.
+	WithdrawObligation bool
+
 	Timeline TimelineKind
 }
 
@@ -187,6 +214,13 @@ type Transition struct {
 	To      Status
 	Effects Effects
 	Row     string
+
+	// CoveredByIntentID is the commitment whose call covers this one. The
+	// store sets it when a call ends as coalesced, from the slot's owner at
+	// that moment, and the timeline row copies it. Empty for every other
+	// transition. The machine does not decide it: the owner is a fact of the
+	// slot, and reading it back later would name whoever holds the slot then.
+	CoveredByIntentID string
 }
 
 // Decide answers what one commitment does next.
@@ -216,6 +250,8 @@ func decide(in Input) (Transition, error) {
 		return decideRecover(in)
 	case TriggerOperator:
 		return decideOperator(in)
+	case TriggerVerdict:
+		return decideVerdict(in)
 	default:
 		return Transition{}, invalidf("unknown trigger %q", in.Trigger)
 	}
@@ -270,6 +306,28 @@ func decidePreparation(in Input) (Transition, error) {
 			Row: "T4b",
 		}, nil
 
+	case PreparationNoContact:
+		return Transition{
+			To: StatusNoContact,
+			Effects: Effects{
+				ClearLease: true,
+				Timeline:   TimelineNoContact,
+			},
+			Row: "T4c",
+		}, nil
+
+	case PreparationCoalesced:
+		// Not a delivery of its own and not a failure: the escalation goes on
+		// by time, as after any call.
+		return Transition{
+			To: StatusCoalesced,
+			Effects: Effects{
+				ClearLease: true,
+				Timeline:   TimelineCoalesced,
+			},
+			Row: "T4s",
+		}, nil
+
 	default:
 		return Transition{}, invalidf("unknown preparation outcome %q", in.Preparation)
 	}
@@ -286,6 +344,20 @@ func decideFinish(in Input) (Transition, error) {
 	}
 
 	if in.Intent.CancellationRequested {
+		if in.Outcome == OutcomeAccepted && in.Intent.CompletionMode == CompletionOnProviderReceipt {
+			// The request to stop arrived while the call was being placed, and
+			// the provider took it. The call exists; whether it happens is
+			// still worth knowing, and the history has to say what it was.
+			// What the withdrawal changes is recorded with it: a call that
+			// turns out not to have happened is not made again.
+			waiting, err := awaitReceipt(in, "T16r")
+			if err != nil {
+				return Transition{}, err
+			}
+			waiting.Effects.ConsumeCancellation = true
+			waiting.Effects.WithdrawObligation = true
+			return waiting, nil
+		}
 		if in.Outcome == OutcomeAccepted {
 			settled, err := settleApplied(in, ProofAccepted, "T16")
 			if err != nil {
@@ -327,6 +399,9 @@ func decideFinish(in Input) (Transition, error) {
 		}, nil
 
 	case OutcomePermanentRejection:
+		if in.Intent.CompletionMode == CompletionOnProviderReceipt && in.Intent.Form == FormOneShot {
+			return refusedCall(in)
+		}
 		return Transition{
 			To: StatusPermanentFailed,
 			Effects: Effects{
@@ -496,13 +571,207 @@ func reduceProviderAcceptance(in Input, row string) (Transition, error) {
 	case CompletionOnAcceptance:
 		return settleApplied(in, ProofAccepted, row)
 	case CompletionOnProviderReceipt:
-		// The channel would go on to wait for the provider's own confirmation.
-		// Nothing may be admitted in that mode yet, so reaching here means the
-		// validation that guarantees it has been bypassed.
-		return Transition{}, invalidf("completion mode %s is not reachable in this build",
-			in.Intent.CompletionMode)
+		return awaitReceipt(in, row+"r")
 	default:
 		return Transition{}, invalidf("unknown completion mode %q", in.Intent.CompletionMode)
+	}
+}
+
+// refusedCall is one provider's definite refusal of a call. It is not the end
+// of the commitment: another integration may reach the person, and running
+// out of them is preparation's to say. Nor is it a reason to move on while
+// an earlier call of the generation may be ringing - another provider then
+// would be a second call to somebody whose first one nobody has heard the end
+// of. So the generation decides: settled, the next integration; in doubt,
+// wait for the doubt to resolve like any call.
+func refusedCall(in Input) (Transition, error) {
+	if in.DoubtInGeneration {
+		return Transition{
+			To: StatusAwaitingReceipt,
+			Effects: Effects{
+				ClearLease:          true,
+				ClearCurrentAttempt: true,
+				BumpFailureStreak:   true,
+				AwaitReceipt:        true,
+			},
+			Row: "T10w",
+		}, nil
+	}
+	return Transition{
+		To: StatusPending,
+		Effects: Effects{
+			ClearLease:          true,
+			ClearCurrentAttempt: true,
+			NewGeneration:       true,
+			ScheduleNow:         true,
+			BumpFailureStreak:   true,
+			Timeline:            TimelineNotPlaced,
+		},
+		Row: "T10r",
+	}, nil
+}
+
+// awaitReceipt is an acceptance that only means "queued": the call exists at
+// the provider, and the commitment waits to hear what became of it.
+//
+// One-shot only. An editable card is changed after it is made, and a change
+// to a message whose very existence is still unconfirmed has nothing to be
+// aimed at.
+func awaitReceipt(in Input, row string) (Transition, error) {
+	if in.Intent.Form != FormOneShot {
+		return Transition{}, invalidf("only a one-shot commitment waits for the provider's word")
+	}
+	return Transition{
+		To: StatusAwaitingReceipt,
+		Effects: Effects{
+			ClearLease:          true,
+			ClearCurrentAttempt: true,
+			ResetFailureStreak:  true,
+			StoreReceipt:        true,
+			AwaitReceipt:        true,
+			Timeline:            TimelineHandedOver,
+		},
+		Row: row,
+	}, nil
+}
+
+// decideVerdict is what the provider's word, added up, does to a commitment.
+//
+// From awaiting_receipt it ends the wait one of four ways. From pending - a
+// call whose request ended in doubt and is due to be made again - only two
+// verdicts mean anything: the doubtful call did happen, so the repeat is not
+// needed, or it is known and still going, so the repeat would be a second call
+// while the first is ringing. Anything else leaves the repeat to happen, and
+// asking is a caller's mistake.
+func decideVerdict(in Input) (Transition, error) {
+	if in.Intent.CompletionMode != CompletionOnProviderReceipt || in.Intent.Form != FormOneShot {
+		return Transition{}, invalidf("a verdict for a commitment that does not wait for one")
+	}
+	switch in.Intent.Status {
+	case StatusAwaitingReceipt:
+		return verdictWhileAwaiting(in)
+	case StatusPending:
+		return verdictWhilePending(in)
+	case StatusSending:
+		return verdictWhileSending(in)
+	default:
+		return Transition{}, invalidf("a verdict for a commitment in %s", in.Intent.Status)
+	}
+}
+
+func verdictWhileAwaiting(in Input) (Transition, error) {
+	switch in.Verdict {
+	case VerdictHappened:
+		return settleApplied(in, ProofProviderConfirmed, "T35")
+
+	case VerdictNotPlaced:
+		if in.Intent.ObligationWithdrawn {
+			// Nobody needs it any more, and it did not happen: nothing to do
+			// again.
+			return Transition{
+				To:      StatusCanceled,
+				Effects: Effects{Timeline: TimelineCanceled},
+				Row:     "T36w",
+			}, nil
+		}
+		// The provider says, definitely, that the call did not take place.
+		// Repeating the same request at the same address under the same key
+		// would repeat the failure; a new generation resolves afresh.
+		return Transition{
+			To: StatusPending,
+			Effects: Effects{
+				NewGeneration:     true,
+				ScheduleNow:       true,
+				BumpFailureStreak: true,
+				Timeline:          TimelineNotPlaced,
+			},
+			Row: "T36",
+		}, nil
+
+	case VerdictUnknown:
+		// The wait is over and nothing settled it. The call was accepted into
+		// the provider's queue; counting on the next step of the policy is
+		// better than a second call in a storm.
+		return settleApplied(in, ProofAssumed, "T37")
+
+	case VerdictStillGoing:
+		return Transition{
+			To:      StatusAwaitingReceipt,
+			Effects: Effects{AwaitReceipt: true},
+			Row:     "T38",
+		}, nil
+
+	default:
+		return Transition{}, invalidf("unknown verdict %q", in.Verdict)
+	}
+}
+
+// verdictWhileSending is a request ending - answered, or abandoned with its
+// lease - for a commitment one of whose earlier calls is already known to have
+// taken place: the event about it came in while this request was open. The
+// obligation was discharged by that call, whatever this request comes to; a
+// refusal of it must not end the commitment as failed, nor stop the
+// escalation behind it.
+func verdictWhileSending(in Input) (Transition, error) {
+	if in.Verdict != VerdictHappened {
+		return Transition{}, invalidf("verdict %s for a commitment whose request is still open", in.Verdict)
+	}
+	settled, err := settleApplied(in, ProofProviderConfirmed, "T35")
+	if err != nil {
+		return Transition{}, err
+	}
+	settled.Row = "T35s"
+	settled.Effects.ConsumeCancellation = in.Intent.CancellationRequested
+	return settled, nil
+}
+
+func verdictWhilePending(in Input) (Transition, error) {
+	switch in.Verdict {
+	case VerdictHappened:
+		settled, err := settleApplied(in, ProofProviderConfirmed, "T35")
+		if err != nil {
+			return Transition{}, err
+		}
+		settled.Row = "T35p"
+		return settled, nil
+
+	case VerdictStillGoing:
+		return Transition{
+			To: StatusAwaitingReceipt,
+			Effects: Effects{
+				ClearLease:   true,
+				StoreReceipt: true,
+				AwaitReceipt: true,
+			},
+			Row: "T39",
+		}, nil
+
+	case VerdictNotPlaced:
+		if in.Intent.ObligationWithdrawn {
+			return Transition{
+				To:      StatusCanceled,
+				Effects: Effects{ClearLease: true, Timeline: TimelineCanceled},
+				Row:     "T36w",
+			}, nil
+		}
+		// The doubtful call turned out definitely not to have happened, and no
+		// doubt is left in the generation. The repeat goes ahead - as a new
+		// generation, resolved afresh, not through the integration that just
+		// failed under the same key.
+		return Transition{
+			To: StatusPending,
+			Effects: Effects{
+				ClearLease:        true,
+				NewGeneration:     true,
+				ScheduleNow:       true,
+				BumpFailureStreak: true,
+				Timeline:          TimelineNotPlaced,
+			},
+			Row: "T36p",
+		}, nil
+
+	default:
+		return Transition{}, invalidf("verdict %s leaves a pending commitment to its repeat", in.Verdict)
 	}
 }
 
@@ -527,8 +796,8 @@ func settleApplied(in Input, proof Proof, row string) (Transition, error) {
 	switch proof {
 	case ProofAccepted:
 		effects.Timeline = TimelineSent
-	case ProofDelivered:
-		effects.Timeline = TimelineDelivered
+	case ProofProviderConfirmed:
+		effects.Timeline = TimelineProviderConfirmed
 	case ProofAssumed:
 		effects.Timeline = TimelineAssumedAccepted
 		effects.RecordDuplicateRisk = true

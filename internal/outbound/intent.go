@@ -79,9 +79,29 @@ const (
 	// StatusManualReview is waiting for a person. Nothing automatic leaves it.
 	StatusManualReview Status = "manual_review"
 
+	// StatusAwaitingReceipt is a commitment whose call the provider accepted
+	// into its own queue, waiting to hear what became of it. Only a channel
+	// whose acceptance means "queued" gets here - a phone call rings, is
+	// answered or not, after the request that made it has returned. It holds
+	// no lease and no open attempt: what moves it is the provider's word, by
+	// callback or by poll, or the end of the wait.
+	StatusAwaitingReceipt Status = "awaiting_receipt"
+
 	StatusSucceeded       Status = "succeeded"
 	StatusPermanentFailed Status = "permanent_failed"
 	StatusExpired         Status = "expired"
+
+	// StatusNoContact is a commitment that had nobody to send to through its
+	// provider: the person has no number, has not verified it, or no provider
+	// can reach it. Not a failure of the channel - nothing was refused - and
+	// so not the reason the escalation behind it stops.
+	StatusNoContact Status = "no_contact"
+
+	// StatusCoalesced is a call that was not placed because the person was
+	// called a moment ago: another commitment's call, within the window that
+	// keeps a storm from ringing one phone over and over. Not a delivery of its
+	// own, and not a failure.
+	StatusCoalesced Status = "coalesced"
 
 	// StatusCanceled is a commitment the domain withdrew. It is not proof that
 	// nothing went out: a send that was already in flight may well have landed.
@@ -91,7 +111,8 @@ const (
 // Terminal reports whether a status is one only an operator can leave.
 func (s Status) Terminal() bool {
 	switch s {
-	case StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled:
+	case StatusSucceeded, StatusPermanentFailed, StatusExpired, StatusCanceled, StatusNoContact,
+		StatusCoalesced:
 		return true
 	default:
 		return false
@@ -130,8 +151,10 @@ type Proof string
 const (
 	// ProofAccepted: the provider took the message.
 	ProofAccepted Proof = "accepted"
-	// ProofDelivered: the provider later confirmed delivery. Not reachable yet.
-	ProofDelivered Proof = "delivered"
+	// ProofProviderConfirmed: the provider later said the effect happened - for a
+	// call, that it was put through and ended. Not that a person heard it: no
+	// provider can say that, and the history does not claim it.
+	ProofProviderConfirmed Proof = "provider_confirmed"
 	// ProofAssumed: nobody confirmed anything and somebody decided to call it
 	// delivered. The risk is recorded with it.
 	ProofAssumed Proof = "assumed"
@@ -161,6 +184,15 @@ const (
 	// PreparationPermanent is a refusal that will repeat until somebody changes
 	// something: no integration, no linked identity, an unsupported payload.
 	PreparationPermanent PreparationOutcome = "permanent"
+
+	// PreparationNoContact is a recipient with nobody to send to through this
+	// provider. The commitment ends without a failure.
+	PreparationNoContact PreparationOutcome = "no_contact"
+
+	// PreparationCoalesced is a call the person's call slot answers instead:
+	// another call reached for them within the window. Decided by the store
+	// under the slot's lock, never by a channel.
+	PreparationCoalesced PreparationOutcome = "coalesced"
 
 	// PreparationTransient is a refusal that may not repeat - a cache that was
 	// not warm, a lookup that failed. The database is still reachable, so the
@@ -204,6 +236,20 @@ type Intent struct {
 	GenerationNo         int
 	AttemptsInGeneration int
 	FailureStreak        int
+
+	// BoundEndpoint is the address the current generation is bound to, empty
+	// when none is. A channel compares it with what it would resolve now: a
+	// call bound to a number the person has since replaced, or stopped
+	// vouching for, must not be placed - the store would send it to the bound
+	// address whatever the channel proposes.
+	BoundEndpoint string
+
+	// BoundContext is what the current generation is bound to beside the
+	// address - for a call, the integration and account it is placed through
+	// - as stored. Undecoded here: a commitment whose context no build can
+	// read is still read, and refused where the context is needed
+	// (DecodeBoundContext), with the reason in its journal.
+	BoundContext json.RawMessage
 
 	// GenerationBound says the current external effect has an address and a
 	// provider key of its own. It is a fact rather than a count: a refusal that
@@ -261,6 +307,13 @@ type Intent struct {
 
 	CancellationRequested bool
 	AcceptedDuplicateRisk bool
+
+	// ObligationWithdrawn says what this commitment was for no longer needs
+	// doing - the alert was acknowledged - while its external effect may still
+	// be under way. A call already placed is not undone by that, so the status
+	// stays where it is; what changes is that a call which turns out not to
+	// have happened is not made again.
+	ObligationWithdrawn bool
 
 	NotBefore     time.Time
 	NextAttemptAt time.Time

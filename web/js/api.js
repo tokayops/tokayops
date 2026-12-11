@@ -60,9 +60,11 @@ async function request(endpoint, options = {}) {
         if (!response.ok) {
             // Handle 401 Unauthorized globally
             if (response.status === 401) {
-                // If we are not on the login page, redirect
+                // If we are not on the login page, redirect. The route that
+                // was open goes with the redirect, or a deep link dies here.
                 if (!window.location.pathname.includes('login.html')) {
-                    window.location.href = '/login.html';
+                    const target = window.ReturnPath ? window.ReturnPath.loginLocation() : '/login.html';
+                    window.location.href = target;
                     throw new Error('Unauthorized'); // Stop processing
                 }
             }
@@ -195,6 +197,48 @@ const API = {
                 baseURL: '/api/auth',
                 method: 'DELETE',
             }),
+        },
+
+        /**
+         * Phone: the number, the call with a code that verifies it, and the
+         * test calls that show a call gets through Do Not Disturb.
+         */
+        phone: {
+            get: () => request('/me/phone', { baseURL: '/api/auth' }),
+            set: (value) => request('/me/phone', {
+                baseURL: '/api/auth',
+                method: 'PUT',
+                body: JSON.stringify({ value }),
+            }),
+            remove: () => request('/me/phone', {
+                baseURL: '/api/auth',
+                method: 'DELETE',
+            }),
+            callWithCode: () => request('/me/phone/verify-call', {
+                baseURL: '/api/auth',
+                method: 'POST',
+            }),
+            confirm: (code) => request('/me/phone/confirm', {
+                baseURL: '/api/auth',
+                method: 'POST',
+                body: JSON.stringify({ code }),
+            }),
+            pin: (integrationId) => request('/me/phone/pin', {
+                baseURL: '/api/auth',
+                method: 'PUT',
+                body: JSON.stringify({ integration_id: integrationId || '' }),
+            }),
+            testCall: (sender) => request('/me/phone/dnd-check', {
+                baseURL: '/api/auth',
+                method: 'POST',
+                body: JSON.stringify({ sender }),
+            }),
+            confirmTestCall: (sender) => request('/me/phone/dnd-confirm', {
+                baseURL: '/api/auth',
+                method: 'POST',
+                body: JSON.stringify({ sender }),
+            }),
+            vcardURL: '/api/auth/me/phone/vcard',
         },
     },
 
@@ -579,15 +623,18 @@ const API = {
          * @param {Object} config - {timezone, slack_usergroup_id, l1, l2}
          * @param {number} expectedVersion
          * @param {string} [reason] - free text recorded with the revision
+         * @param {string} [handoffNowGroupId] - L1 group to put on duty now
+         *   rather than at the next handoff; not stored with the configuration
          * @returns {Promise<{version, revision_id, noop, created, recreated}>}
          */
-        saveConfig: (teamId, config, expectedVersion, reason) => {
+        saveConfig: (teamId, config, expectedVersion, reason, handoffNowGroupId) => {
             return request(`/teams/${encodeURIComponent(teamId)}/schedule/config`, {
                 method: 'PUT',
                 body: JSON.stringify({
                     ...config,
                     expected_version: expectedVersion,
                     ...(reason ? { reason } : {}),
+                    ...(handoffNowGroupId ? { l1_handoff_now_group_id: handoffNowGroupId } : {}),
                 }),
             });
         },
@@ -599,13 +646,18 @@ const API = {
          * @param {string} teamId
          * @param {Object} config - the same payload the save would carry
          * @param {Date} [until] - end of the previewed window
+         * @param {Object} [options] - fetch options, plus `handoffNowGroupId`
+         *   to preview the same immediate handoff the save would carry
          */
         preview: (teamId, config, until, options = {}) => {
+            const { handoffNowGroupId, ...fetchOptions } = options;
             const query = buildQuery({ until: until ? until.toISOString() : null });
             return request(`/teams/${encodeURIComponent(teamId)}/schedule/preview${query}`, {
                 method: 'POST',
-                body: JSON.stringify(config),
-                ...options,
+                body: JSON.stringify(handoffNowGroupId
+                    ? { ...config, l1_handoff_now_group_id: handoffNowGroupId }
+                    : config),
+                ...fetchOptions,
             });
         },
 
@@ -738,6 +790,16 @@ const API = {
          * The policy editor uses this to build the (provider, target_kind) dropdown.
          */
         list: () => request('/providers'),
+    },
+
+    // Who, of these people, will not take a call. The answer is a reason
+    // per person. It does not carry numbers.
+    calls: {
+        reachability: (userIds, options = {}) => request('/call-reachability', {
+            ...options,
+            method: 'POST',
+            body: JSON.stringify({ user_ids: userIds }),
+        }),
     },
 
     policies: {

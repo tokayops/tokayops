@@ -201,7 +201,9 @@ var (
 // Deliberately absent: the age of the oldest pending commitment. A step of an
 // escalation that is scheduled for ten minutes' time, and a retry waiting out
 // its backoff, are planned work - counted as a backlog they would wake somebody
-// for a system that is doing exactly what it was told.
+// for a system that is doing exactly what it was told. A phone call waiting
+// for account capacity is a different fact: it has its own column and its own
+// gauge, because updated_at and not_before move for other reasons.
 var (
 	// OutboundAttemptsTotal counts calls that were STARTED, by how they ended.
 	//
@@ -253,6 +255,22 @@ var (
 		Name: "outbound_contract_violations_total",
 		Help: "Refusals that indicate a broken contract rather than a failed delivery.",
 	}, []string{"op", "kind"})
+
+	// OutboundProviderEventsTotal counts what became of each event a provider
+	// sent about a call it accepted: applied, ignored (its commitment had ended,
+	// or its status is one this build does not know), or unmatched - waiting
+	// for an attempt that may never turn up.
+	OutboundProviderEventsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "outbound_provider_events_total",
+		Help: "Provider events about accepted calls, by what applying them came to.",
+	}, []string{"provider", "outcome"})
+
+	// OutboundReceiptPollsTotal counts the questions put to a provider about a
+	// call it accepted and has not said the end of: answered, or failed to ask.
+	OutboundReceiptPollsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "outbound_receipt_polls_total",
+		Help: "Polls of a provider about accepted calls, by result.",
+	}, []string{"family", "result"})
 
 	// OutboundAdmissionsTotal counts what happened to each admission offered to
 	// the domain.
@@ -331,7 +349,7 @@ var (
 	OutboundWorkerTicksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "outbound_worker_ticks_total",
 		Help: "Passes of the delivery worker of each family, including passes that found nothing to do. A stopped rate is a stopped worker.",
-	}, []string{"family"})
+	}, []string{"family", "lane"})
 
 	// OutboundFanOutTicksTotal is the same signal for the webhook family's
 	// producer, which runs in a loop of its own.
@@ -378,6 +396,20 @@ var (
 		Name: "outbound_leases_expired_total",
 		Help: "Attempts closed by recovery because their worker's lease ran out, by the status the commitment went to.",
 	}, []string{"family", "to"})
+
+	// OutboundCallRevokeFailuresTotal counts requests to take a call back that
+	// the provider refused or did not answer. A request the provider accepted
+	// is not counted. No labels, so the series exists at zero from process
+	// start.
+	//
+	// Best effort, like every counter in a process. A restart loses what has
+	// not been scraped, and the alert on it is a warning. The failure is not
+	// stored: after the claim has moved the next try, a failed request looks
+	// like one that has not been tried yet.
+	OutboundCallRevokeFailuresTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "outbound_call_revoke_failures_total",
+		Help: "Requests to take a call back that the provider refused or did not answer. A process counter: a restart loses what it had not scraped, and a request that was accepted is not counted.",
+	})
 )
 
 // Tier 8 - storage contract
@@ -486,12 +518,15 @@ func init() {
 	register(OutboundAttemptsTotal)
 	register(OutboundIntentsTerminalTotal)
 	register(OutboundContractViolationsTotal)
+	register(OutboundProviderEventsTotal)
+	register(OutboundReceiptPollsTotal)
 	register(OutboundAdmissionsTotal)
 	register(OutboundDesiredRevisionsTotal)
 	register(OutboundAdmissionLatencySeconds)
 	register(OutboundWorkerTicksTotal)
 	register(OutboundFanOutTicksTotal)
 	register(OutboundLeasesExpiredTotal)
+	register(OutboundCallRevokeFailuresTotal)
 	register(OutboundRetentionWindowDays)
 	register(OutboundRetentionLastSuccess)
 	register(OutboundRetentionDeletedTotal)

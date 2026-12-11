@@ -148,6 +148,88 @@ type Policy struct {
 	BackoffCap time.Duration
 }
 
+// ReceiptPolicy is the wait for the provider's word.
+type ReceiptPolicy struct {
+	// FirstWait is how long after the acceptance the commitment is first
+	// asked about, if no callback came: the longest a call can ring, with room
+	// for the provider to put it through.
+	FirstWait time.Duration
+	// PollInterval is how long after one poll the next is due.
+	PollInterval time.Duration
+	// Deadline is how long after the first acceptance of a generation the wait
+	// ends whatever was heard, and the call is assumed to have happened.
+	Deadline time.Duration
+	// PollDeadline bounds one poll.
+	PollDeadline time.Duration
+}
+
+// The phone provider's numbers. A call runs in the paging family, on a worker
+// and a pool of its own, so these are the provider's and not a family's: the
+// wait for the provider's word, and how soon a call may be tried again.
+const (
+	// PhonePoolSize is how many calls one instance places at once. The
+	// account's own limit is the real ceiling, and calls wait for it before
+	// they are placed; this keeps a stalled request from holding more than a
+	// handful of slots.
+	PhonePoolSize = 4
+
+	// PhoneFirstWait is a minute of ringing and half a minute to put it
+	// through.
+	PhoneFirstWait    = 90 * time.Second
+	PhonePollInterval = 30 * time.Second
+	// PhoneReceiptDeadline is how long a call is waited for before it is
+	// assumed to have happened. Ten minutes: a page later than that is the
+	// next step's job.
+	PhoneReceiptDeadline = 10 * time.Minute
+	PhonePollDeadline    = 10 * time.Second
+
+	// PhoneRetryFloor is the soonest a call is tried again after a request
+	// that may have placed it. The family's curve starts at about two
+	// seconds; for a call whose answer was lost that is several real calls a
+	// minute.
+	PhoneRetryFloor = time.Minute
+
+	// PhoneSlotWindow is how long after a call that may have rung the person
+	// is not called again for another commitment. A rate, not a claim that the
+	// first call woke anybody.
+	PhoneSlotWindow = 5 * time.Minute
+
+	// PhoneCapacityRecheck is the longest a call waits before it asks the
+	// account again. A held reservation is given back when its call ends,
+	// which nothing announces, so the wait is short and bounded rather than
+	// the hold's own end.
+	PhoneCapacityRecheck = 5 * time.Second
+
+	// PhoneRevokeDeadline bounds one request to take a call back, and
+	// PhoneRevokeRetry is when a call whose revocation failed is tried again.
+	PhoneRevokeDeadline = 5 * time.Second
+	PhoneRevokeRetry    = 5 * time.Second
+)
+
+// ReceiptPolicyOf is the wait for the provider's word for a provider whose
+// acceptance only means "queued", and false for the others.
+func ReceiptPolicyOf(provider string) (ReceiptPolicy, bool) {
+	if provider != keys.ProviderPhone {
+		return ReceiptPolicy{}, false
+	}
+	return ReceiptPolicy{
+		FirstWait:    PhoneFirstWait,
+		PollInterval: PhonePollInterval,
+		Deadline:     PhoneReceiptDeadline,
+		PollDeadline: PhonePollDeadline,
+	}, true
+}
+
+// RetryFloorOf is the soonest a provider's commitment is tried again after a
+// failure, whatever the family's curve says. Zero for every provider but the
+// phone.
+func RetryFloorOf(provider string) time.Duration {
+	if provider == keys.ProviderPhone {
+		return PhoneRetryFloor
+	}
+	return 0
+}
+
 // PolicyOf is the closed set of families this build executes.
 //
 // Closed and by name: a worker that took its numbers from a caller could be

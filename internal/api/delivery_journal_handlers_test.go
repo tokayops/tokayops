@@ -206,6 +206,58 @@ func TestTheJournalOfOneDelivery(t *testing.T) {
 	if resp.Observations == nil {
 		t.Error("observations are absent rather than empty")
 	}
+	if resp.Effects == nil {
+		t.Error("effects are absent rather than empty")
+	}
+}
+
+// The two facts about taking a call back travel separately. A request the
+// provider accepted is revoke_requested_at. The state is what the call then
+// did, and happened is not withdrawn.
+func TestTheJournalKeepsARequestedRevokeApartFromTheOutcome(t *testing.T) {
+	r := setupJournalRoutes(t)
+	at := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	requested := at.Add(time.Minute)
+	r.fake.journal = &outbound.Journal{
+		Intent: outbound.Intent{
+			ID: "d-call", Family: outbound.FamilyNotification, Provider: "phone",
+			Status: outbound.StatusSucceeded, NotBefore: at, NextAttemptAt: at,
+			CreatedAt: at, UpdatedAt: at,
+		},
+		Effects: []outbound.EffectRecord{{
+			AttemptID: "a-1", ExternalRef: "CA-happened", State: outbound.EffectHappened,
+			RevokeRequestedAt: &requested, UpdatedAt: at.Add(2 * time.Minute),
+		}},
+	}
+	rec := r.get("/api/v1/deliveries/d-call", "denis")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp DeliveryJournalResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Effects) != 1 || resp.Effects[0].ExternalRef != "CA-happened" ||
+		resp.Effects[0].State != string(outbound.EffectHappened) ||
+		resp.Effects[0].RevokeRequestedAt == nil || !resp.Effects[0].RevokeRequestedAt.Equal(requested) {
+		t.Fatalf("a call that happened after the request: %+v", resp.Effects)
+	}
+	if resp.Effects[0].State == string(outbound.EffectWithdrawn) {
+		t.Fatal("a call that happened was reported withdrawn")
+	}
+
+	r.fake.journal.Effects = []outbound.EffectRecord{{
+		AttemptID: "a-2", ExternalRef: "CA-back", State: outbound.EffectWithdrawn, UpdatedAt: at,
+	}}
+	rec = r.get("/api/v1/deliveries/d-call", "denis")
+	var withdrawn DeliveryJournalResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &withdrawn); err != nil {
+		t.Fatal(err)
+	}
+	if len(withdrawn.Effects) != 1 || withdrawn.Effects[0].State != string(outbound.EffectWithdrawn) ||
+		withdrawn.Effects[0].RevokeRequestedAt != nil {
+		t.Fatalf("a withdrawn call: %+v", withdrawn.Effects)
+	}
 }
 
 func TestTheGroupsDeliveriesRouteShapesBothHalves(t *testing.T) {

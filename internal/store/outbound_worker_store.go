@@ -38,7 +38,7 @@ func (s *Store) ExpireDueIntents(ctx context.Context, family string, limit int) 
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE outbound_intents
 		SET status = 'expired', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()
 		WHERE id IN (
 			SELECT id FROM outbound_intents
 			WHERE delivery_family = $1 AND status = 'pending' AND expires_at <= now()
@@ -75,7 +75,7 @@ func (s *Store) ExpireDueIntents(ctx context.Context, family string, limit int) 
 		// Set-based, so the machine cannot be asked per row - but the alert
 		// still hears exactly what T20 says it hears.
 		if e.AlertGroupID != "" {
-			message, eventType, ok := timelineLine(outbound.TimelineExpired)
+			message, eventType, ok := timelineLine(outbound.TimelineExpired, "")
 			if !ok {
 				return nil, outboundContractf("an expiry has no wording for the alert")
 			}
@@ -114,9 +114,9 @@ func (s *Store) DueSnapshot(ctx context.Context, family string) ([]outbound.Prov
 		             AND due.attempts_in_generation = 0) AS claimable_fresh,
 		       EXTRACT(EPOCH FROM (now() - min(due.next_attempt_at))) AS lateness_seconds
 		FROM outbound_intents due
-		`+satelliteJoins+dmJoins+`
+		`+satelliteJoins+dmJoins+callSlotJoins+`
 		WHERE due.delivery_family = $1 AND due.status = 'pending' AND due.next_attempt_at <= now()
-		  `+satelliteMayGo+dmMayGo+`
+		  `+satelliteMayGo+dmMayGo+callSlotMayGo+`
 		GROUP BY due.provider`, family)
 	if err != nil {
 		return nil, fmt.Errorf("read the queue: %w", err)
@@ -213,12 +213,12 @@ func claimStatement(phase outbound.ClaimPhase) (string, error) {
 		    updated_at = now()
 		FROM (
 			SELECT due.id FROM outbound_intents due
-			` + satelliteJoins + dmJoins + `
+			` + satelliteJoins + dmJoins + callSlotJoins + `
 			WHERE due.delivery_family = $1 AND due.provider = $2 AND due.status = 'pending'
 			  AND due.next_attempt_at <= now()
 			  AND (due.expires_at IS NULL OR due.expires_at > now())
 			  AND (due.locked_until IS NULL OR due.locked_until <= now())
-			  ` + satelliteMayGo + dmMayGo + `
+			  ` + satelliteMayGo + dmMayGo + callSlotMayGo + `
 			  %s
 			ORDER BY %s
 			LIMIT $3
@@ -254,17 +254,18 @@ func claimStatement(phase outbound.ClaimPhase) (string, error) {
 // nothing to do with.
 func (s *Store) RecoverStaleAttempts(ctx context.Context, family string, limit int) ([]outbound.Recovered, error) {
 	type candidate struct {
-		intentID  string
-		attemptID string
-		groupID   string
-		policy    outbound.AmbiguityPolicy
+		intentID   string
+		attemptID  string
+		groupID    string
+		policy     outbound.AmbiguityPolicy
+		completion outbound.CompletionMode
 	}
 
 	// An unlocked read: the guards are re-checked under the lock below, so a
 	// candidate that stops qualifying between the two is skipped rather than
 	// mishandled.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, current_attempt_id, COALESCE(alert_group_id, ''), ambiguity_policy
+		SELECT id, current_attempt_id, COALESCE(alert_group_id, ''), ambiguity_policy, completion_mode
 		FROM outbound_intents
 		WHERE delivery_family = $1 AND status = 'sending' AND locked_until <= now()
 		ORDER BY locked_until, id
@@ -275,7 +276,7 @@ func (s *Store) RecoverStaleAttempts(ctx context.Context, family string, limit i
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.intentID, &c.attemptID, &c.groupID, &c.policy); err != nil {
+		if err := rows.Scan(&c.intentID, &c.attemptID, &c.groupID, &c.policy, &c.completion); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -290,7 +291,11 @@ func (s *Store) RecoverStaleAttempts(ctx context.Context, family string, limit i
 	for _, c := range candidates {
 		// The group is locked first for anything that could end up writing to
 		// it - here, a policy that turns doubt into a success.
-		lockGroup := c.groupID != "" && c.policy == outbound.PolicyAssumeAccepted
+		// So is a call whose acceptance only means "queued": an event about
+		// one of its calls may already have said how it ended, and the
+		// verdict asked below writes to the group.
+		lockGroup := c.groupID != "" && (c.policy == outbound.PolicyAssumeAccepted ||
+			c.completion == outbound.CompletionOnProviderReceipt)
 
 		result, err := s.recoverOne(ctx, c.intentID, c.attemptID, c.groupID, lockGroup)
 		if err != nil {
@@ -386,6 +391,15 @@ func (s *Store) recoverOne(ctx context.Context, intentID, attemptID, groupID str
 	if err != nil {
 		return nil, err
 	}
+	// The worker died, and an event about this commitment's call may have
+	// come in while it held the request: it was applied to the object and is
+	// not coming again. A call known to have taken place settles the
+	// commitment here, as Finalize would have.
+	if settled, discharged, err := dischargedByEarlierCallTx(ctx, tx, *intent); err != nil {
+		return nil, err
+	} else if discharged {
+		transition = settled
+	}
 
 	backoff, err := outbound.BackoffFor(intent.Family, intent.FailureStreak+1)
 	if err != nil {
@@ -400,6 +414,21 @@ func (s *Store) recoverOne(ctx context.Context, intentID, attemptID, groupID str
 		Reason:          "the lease expired with an attempt in flight",
 	}); err != nil {
 		return nil, err
+	}
+	// And a call known to be ringing, or known not to have happened, decides
+	// the repeat the recovery just scheduled - the same question Finalize asks.
+	if intent.CompletionMode == outbound.CompletionOnProviderReceipt && transition.To == outbound.StatusPending {
+		after, err := readIntentTx(ctx, tx, intent.ID)
+		if err != nil {
+			return nil, err
+		}
+		moved, err := reviewReceiptTx(ctx, tx, *after, false)
+		if err != nil {
+			return nil, err
+		}
+		if moved.To != "" {
+			transition = moved
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -454,6 +483,19 @@ func (s *Store) BeginAttempt(ctx context.Context,
 	// the lock order depends on it, and the payload does not change.
 	var stopping bool
 	var failedStep keys.Slot
+	if req.Preparation == outbound.PreparationNoContact {
+		// Nobody to reach writes a line in the alert's history, so the group
+		// comes first here too. It never stops the escalation.
+		unlocked, err := readIntentTx(ctx, tx, req.IntentID)
+		if err != nil {
+			return outbound.BeginAttemptResult{}, err
+		}
+		if unlocked != nil && unlocked.AlertGroupID != "" {
+			if err := lockAlertGroupTx(ctx, tx, unlocked.AlertGroupID); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+		}
+	}
 	if req.Preparation == outbound.PreparationPermanent {
 		unlocked, err := readIntentTx(ctx, tx, req.IntentID)
 		if err != nil {
@@ -489,12 +531,32 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		}
 	}
 
+	// A call goes through the person's slot and the account's room, both
+	// taken before the commitment: the order is slot, then the account or the
+	// group, then the commitment. The person is immutable, so reading it
+	// without a lock first is fine.
+	var gate *callGate
+	if req.Preparation == outbound.PreparationReady && req.Capacity != nil {
+		unlocked, err := readIntentTx(ctx, tx, req.IntentID)
+		if err != nil {
+			return outbound.BeginAttemptResult{}, err
+		}
+		if unlocked != nil {
+			if gate, err = enterCallGateTx(ctx, tx, *unlocked, *req.Capacity); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+		}
+	}
+
 	intent, _, err := lockIntentTx(ctx, tx, req.IntentID)
 	if err != nil {
 		return outbound.BeginAttemptResult{}, err
 	}
 	if intent == nil {
 		return outbound.BeginAttemptResult{Outcome: outbound.BeginNotFound}, nil
+	}
+	if req.Capacity != nil && afterCallIntentLock != nil {
+		afterCallIntentLock()
 	}
 
 	var (
@@ -528,6 +590,45 @@ func (s *Store) BeginAttempt(ctx context.Context,
 	case intent.Status != outbound.StatusPending || !token.Valid ||
 		token.String != req.LeaseToken || !leaseAlive:
 		return outbound.BeginAttemptResult{Outcome: outbound.BeginLeaseLost}, nil
+	}
+
+	if req.Preparation == outbound.PreparationReady && intent.Provider == keys.ProviderPhone && gate == nil {
+		return outbound.BeginAttemptResult{}, outboundContractf(
+			"call %s was prepared without its account's limits", intent.ID)
+	}
+	if gate != nil {
+		var wait time.Duration
+		switch {
+		case gate.slot == slotBusy:
+			// Somebody else's call to the person is under way. The claim
+			// will not take this one again until that call has ended.
+		case gate.slot == slotWindow:
+			req.Preparation = outbound.PreparationCoalesced
+			req.ErrorClass = "coalesced"
+			// The covering id travels with the transition. The summary names
+			// it too, for a person reading the attempt, and is not where the
+			// timeline reads it back from.
+			req.CoveredByIntentID = gate.owner
+			req.Summary = fmt.Sprintf("the person was called within the last %s, for commitment %s",
+				outbound.PhoneSlotWindow, gate.owner)
+		case gate.refused != nil:
+			// The account is full. Its room comes back when a call ends,
+			// which nothing announces, so the call asks again soon rather
+			// than at the end of somebody's hold.
+			wait = min(gate.refused.RetryAfter, outbound.PhoneCapacityRecheck)
+		}
+		if req.Preparation == outbound.PreparationReady && (gate.slot == slotBusy || gate.refused != nil) {
+			// A held slot ends a capacity wait. Only the account being full
+			// starts one, and a repeat of that refusal leaves the start where
+			// it is.
+			if err := waitForCallTx(ctx, tx, req.IntentID, wait, gate.slot != slotBusy && gate.refused != nil); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+			return outbound.BeginAttemptResult{Outcome: outbound.BeginWaiting}, nil
+		}
 	}
 
 	// Whether this build can read the commitment at all, before its answer and
@@ -606,7 +707,14 @@ func (s *Store) BeginAttempt(ctx context.Context,
 
 	var boundContext json.RawMessage
 	if transition.Effects.OpenGeneration {
-		if boundContext, err = s.dmContextTx(ctx, tx, *intent); err != nil {
+		// A context the channel chose - the integration a call goes through -
+		// or the one the store derives for a direct message. Never both: a
+		// channel that proposes one is not a Slack direct message.
+		if !req.BoundContext.Empty() {
+			if boundContext, err = req.BoundContext.Encode(); err != nil {
+				return outbound.BeginAttemptResult{}, err
+			}
+		} else if boundContext, err = s.dmContextTx(ctx, tx, *intent); err != nil {
 			return outbound.BeginAttemptResult{}, err
 		}
 	}
@@ -627,6 +735,13 @@ func (s *Store) BeginAttempt(ctx context.Context,
 	bound, err := outbound.DecodeBoundContext(effect.Context)
 	if err != nil {
 		return s.refuseAttempt(ctx, tx, req, *intent, plan, "bound_context_unreadable", err.Error())
+	}
+	if gate != nil && bound.AccountScope != gate.capacity.AccountScope {
+		// The room was counted on one account and the call would go through
+		// another: preparation and the binding read different things.
+		return outbound.BeginAttemptResult{}, outboundContractf(
+			"call %s is bound to account %q and was prepared against %q",
+			intent.ID, bound.AccountScope, gate.capacity.AccountScope)
 	}
 
 	// The key this call is made under. A create carries the generation's own
@@ -688,14 +803,19 @@ func (s *Store) BeginAttempt(ctx context.Context,
 			id, intent_id, attempt_no, record_kind, generation_no, attempt_kind,
 			operation, applied_revision, provider, bound_endpoint, provider_key,
 			request_fingerprint, lease_token, worker_id, started_at,
-			completion_fingerprint_version)
-		VALUES ($1, $2, $3, 'attempt', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), $14)`,
+			completion_fingerprint_version, bound_context)
+		VALUES ($1, $2, $3, 'attempt', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), $14, $15)`,
 		attemptID, req.IntentID, attemptNo, intent.GenerationNo, string(plan.Kind),
 		string(plan.Operation), appliedRevision(content), intent.Provider, effect.Endpoint,
 		providerKey, content.Digest(), req.LeaseToken,
-		nilIfEmpty(req.WorkerID), fingerprintVersion,
+		nilIfEmpty(req.WorkerID), fingerprintVersion, nullableJSON(effect.Context),
 	); err != nil {
 		return outbound.BeginAttemptResult{}, fmt.Errorf("open the attempt: %w", err)
+	}
+	if gate != nil {
+		if err := takeCallSlotTx(ctx, tx, gate, *intent, attemptID); err != nil {
+			return outbound.BeginAttemptResult{}, err
+		}
 	}
 
 	// How long the promise took to become a call, measured by the database at
@@ -725,6 +845,7 @@ func (s *Store) BeginAttempt(ctx context.Context,
 		UPDATE outbound_intents
 		SET status = 'sending', current_attempt_id = $2,
 		    attempts_in_generation = attempts_in_generation + 1,
+		    capacity_wait_since = NULL,
 		    updated_at = now()
 		WHERE id = $1`, req.IntentID, attemptID); err != nil {
 		return outbound.BeginAttemptResult{}, fmt.Errorf("mark the commitment as sending: %w", err)
@@ -977,6 +1098,10 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return outbound.BeginAttemptResult{}, err
 	}
+	// Stamped here, from the owner the gate read in this transaction, so the
+	// timeline row and the commitment move together. A later owner of the
+	// slot is somebody else's call.
+	transition.CoveredByIntentID = req.CoveredByIntentID
 
 	attemptNo, err := nextAttemptNoTx(ctx, tx, req.IntentID)
 	if err != nil {
@@ -1021,6 +1146,17 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 	}); err != nil {
 		return outbound.BeginAttemptResult{}, err
 	}
+	// A transient refusal stays pending, so leaving pending does not clear
+	// the capacity wait. The refusal is a different reason for waiting, and
+	// the next time the account is full the clock starts again. A permanent
+	// refusal and a covered call leave pending, and that transition clears it.
+	if req.Preparation == outbound.PreparationTransient {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbound_intents SET capacity_wait_since = NULL
+			WHERE id = $1 AND capacity_wait_since IS NOT NULL`, req.IntentID); err != nil {
+			return outbound.BeginAttemptResult{}, fmt.Errorf("end the capacity wait of %s: %w", req.IntentID, err)
+		}
+	}
 	withdrawn := 0
 	if stop != nil && transition.To == outbound.StatusPermanentFailed {
 		if withdrawn, err = stopEscalationTx(ctx, tx, intent, *stop); err != nil {
@@ -1044,8 +1180,11 @@ func (s *Store) recordPreparation(ctx context.Context, tx *sql.Tx,
 	result := outbound.BeginAttemptResult{
 		Outcome: outbound.BeginPreparedRetry, AttemptID: recordID, AttemptNo: attemptNo,
 	}
-	if req.Preparation == outbound.PreparationPermanent {
+	switch req.Preparation {
+	case outbound.PreparationPermanent:
 		result.Outcome = outbound.BeginPreparedPermanent
+	case outbound.PreparationCoalesced:
+		result.Outcome = outbound.BeginCoalesced
 	}
 	return result, nil
 }
@@ -1089,10 +1228,14 @@ func (s *Store) FinalizeDeliveryAttempt(ctx context.Context,
 
 	failedStep, stopping := stopsEscalation(*unlocked)
 	stopping = stopping && concluded.Outcome == keys.OutcomePermanentRejection
+	// A call whose acceptance only means "queued" can be settled by this very
+	// transaction whatever the outcome: an event about it may already be in,
+	// and the verdict it leads to writes to the group.
 	lockGroup := groupID != "" &&
 		(concluded.Outcome == keys.OutcomeAccepted ||
 			(concluded.Outcome == keys.OutcomeAmbiguous && policy == outbound.PolicyAssumeAccepted) ||
-			stopping)
+			stopping ||
+			unlocked.CompletionMode == outbound.CompletionOnProviderReceipt)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1306,15 +1449,36 @@ func (s *Store) FinalizeDeliveryAttempt(ctx context.Context,
 		final = stored.Final && applied != nil && stored.Revision == *applied
 	}
 
+	// Whether an earlier call of this generation may still be ringing is what
+	// a refusal of this one means for a call: read from the same facts as the
+	// verdict, before the machine is asked.
+	doubt := false
+	if intent.CompletionMode == outbound.CompletionOnProviderReceipt {
+		facts, err := generationFactsTx(ctx, tx, *intent)
+		if err != nil {
+			return outbound.FinalizeResult{}, err
+		}
+		doubt = facts.Unaccounted > 0 || hasKnownLiveEffect(facts)
+	}
 	transition, err := outbound.Decide(outbound.Input{
-		Intent:          *intent,
-		Trigger:         outbound.TriggerFinishAttempt,
-		Outcome:         completion.Outcome,
-		AttemptRevision: applied,
-		AttemptIsFinal:  final,
+		Intent:            *intent,
+		Trigger:           outbound.TriggerFinishAttempt,
+		Outcome:           completion.Outcome,
+		AttemptRevision:   applied,
+		AttemptIsFinal:    final,
+		DoubtInGeneration: doubt,
 	})
 	if err != nil {
 		return outbound.FinalizeResult{}, err
+	}
+	// An earlier call of this commitment is already known to have taken
+	// place. Whatever this request came to, the commitment is settled by that
+	// call - not failed by a refusal of the repeat, and not the reason the
+	// escalation stops.
+	if settled, discharged, err := dischargedByEarlierCallTx(ctx, tx, *intent); err != nil {
+		return outbound.FinalizeResult{}, err
+	} else if discharged {
+		transition = settled
 	}
 
 	// The attempt's own record. The receipt and the summary are refused if the
@@ -1375,6 +1539,31 @@ func (s *Store) FinalizeDeliveryAttempt(ctx context.Context,
 	if stopping && transition.To == outbound.StatusPermanentFailed {
 		if withdrawn, err = stopEscalationTx(ctx, tx, *intent, failedStep); err != nil {
 			return outbound.FinalizeResult{}, err
+		}
+	}
+
+	// A call the provider only queued. The object it made is written now, and
+	// the question every door asks is asked here too: an event that overtook
+	// this answer may already have said how the call ended, or that the
+	// doubtful call this attempt leaves behind is ringing.
+	if intent.CompletionMode == outbound.CompletionOnProviderReceipt {
+		if completion.Outcome == keys.OutcomeAccepted {
+			if err := recordAcceptedEffectTx(ctx, tx, *intent, req.AttemptID, settledRef); err != nil {
+				return outbound.FinalizeResult{}, err
+			}
+		}
+		if transition.To == outbound.StatusAwaitingReceipt || transition.To == outbound.StatusPending {
+			after, err := readIntentTx(ctx, tx, intent.ID)
+			if err != nil {
+				return outbound.FinalizeResult{}, err
+			}
+			moved, err := reviewReceiptTx(ctx, tx, *after, false)
+			if err != nil {
+				return outbound.FinalizeResult{}, err
+			}
+			if moved.To != "" {
+				transition = moved
+			}
 		}
 	}
 

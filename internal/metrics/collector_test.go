@@ -221,6 +221,47 @@ func TestBusinessCollector_CardsBehind(t *testing.T) {
 	}
 }
 
+// The call gauges are emitted at zero from an empty snapshot. A gauge that
+// disappears when it empties keeps its last value in Prometheus, and a wait
+// that has ended would go on ringing.
+func TestTheCallGaugesAreEmittedAtZero(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics.RegisterCollectorWith(reg, snapshotStub{snap: &model.MetricsSnapshot{}})
+	collected, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, name := range []string{
+		"outbound_call_receipt_overdue",
+		"outbound_call_events_unmatched",
+		"outbound_call_capacity_wait_seconds",
+	} {
+		if got := findGaugeValue(t, collected, name, nil); got != 0 {
+			t.Errorf("%s = %v, want 0", name, got)
+		}
+	}
+
+	reg = prometheus.NewRegistry()
+	metrics.RegisterCollectorWith(reg, snapshotStub{snap: &model.MetricsSnapshot{
+		OutboundCallReceiptOverdue:      2,
+		OutboundCallEventsUnmatched:     1,
+		OutboundCallCapacityWaitSeconds: 181,
+	}})
+	collected, err = reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	if got := findGaugeValue(t, collected, "outbound_call_receipt_overdue", nil); got != 2 {
+		t.Errorf("outbound_call_receipt_overdue = %v, want 2", got)
+	}
+	if got := findGaugeValue(t, collected, "outbound_call_events_unmatched", nil); got != 1 {
+		t.Errorf("outbound_call_events_unmatched = %v, want 1", got)
+	}
+	if got := findGaugeValue(t, collected, "outbound_call_capacity_wait_seconds", nil); got != 181 {
+		t.Errorf("outbound_call_capacity_wait_seconds = %v, want 181", got)
+	}
+}
+
 // collectMetrics registers a fresh collector in a temporary registry, gathers, and returns families.
 func collectMetrics(t *testing.T, s store.StoreInterface) []*dto.MetricFamily {
 	t.Helper()

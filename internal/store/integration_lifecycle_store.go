@@ -202,7 +202,7 @@ func withdrawSubscriberTx(ctx context.Context, tx *sql.Tx, integrationID, reason
 	notSent, err := cancelRowsTx(ctx, tx, `
 		UPDATE outbound_intents
 		SET status = 'canceled', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()
 		WHERE delivery_family = 'webhook' AND target_ref = $1 AND status = 'pending'
 		RETURNING id, parent_intent_id IS NOT NULL`, integrationID)
 	if err != nil {

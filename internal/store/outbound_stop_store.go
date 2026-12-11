@@ -66,7 +66,7 @@ func stopEscalationTx(ctx context.Context, tx *sql.Tx, failed outbound.Intent,
 	notSent, err := stopRowsTx(ctx, tx, `
 		UPDATE outbound_intents
 		SET status = 'canceled', lease_token = NULL, locked_until = NULL,
-		    worker_id = NULL, updated_at = now()`+later+`
+		    worker_id = NULL, capacity_wait_since = NULL, updated_at = now()`+later+`
 		  AND status = 'pending' `+notFollowingASentCard+`
 		RETURNING id`, failed.BatchID, step.Index)
 	if err != nil {

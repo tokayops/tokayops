@@ -1286,7 +1286,8 @@ const outboundIntentColumns = `
 	       create_key IS NOT NULL, payload_schema_version,
 	       provider_key_codec_version, payload, payload_digest, receipt, receipt_ref,
 	       COALESCE(expires_at <= now(), FALSE), created_at, updated_at,
-	       COALESCE(parent_intent_id, ''), awaits_intent_ids`
+	       COALESCE(parent_intent_id, ''), awaits_intent_ids,
+	       obligation_withdrawn_at IS NOT NULL, COALESCE(bound_endpoint, ''), bound_context`
 
 // scanIntent turns one row of outboundIntentColumns into a commitment, and is
 // the only place that mapping exists: two readers that disagreed about it would
@@ -1300,6 +1301,7 @@ func scanIntent(row interface{ Scan(...any) error }) (*outbound.Intent, bool, er
 		payload        []byte
 		coordinates    []byte
 		name           sql.NullString
+		bound          []byte
 		deadlinePassed bool
 	)
 	if err := row.Scan(
@@ -1315,8 +1317,11 @@ func scanIntent(row interface{ Scan(...any) error }) (*outbound.Intent, bool, er
 		&intent.ProviderKeyCodecVersion, &payload, &intent.PayloadDigest,
 		&coordinates, &name,
 		&deadlinePassed, &intent.CreatedAt, &intent.UpdatedAt, &intent.ParentID,
-		pq.Array(&intent.AwaitsIntentIDs)); err != nil {
+		pq.Array(&intent.AwaitsIntentIDs), &intent.ObligationWithdrawn, &intent.BoundEndpoint, &bound); err != nil {
 		return nil, false, err
+	}
+	if len(bound) > 0 {
+		intent.BoundContext = json.RawMessage(bound)
 	}
 
 	intent.AlertGroupID = groupID.String
@@ -1439,6 +1444,32 @@ type transitionWrite struct {
 func applyTransitionTx(ctx context.Context, tx *sql.Tx, w transitionWrite) error {
 	e := w.Transition.Effects
 
+	// The wait for the provider's word is the provider's, never the caller's: a
+	// commitment that starts waiting is first asked about after the longest a
+	// call can take, one that goes on waiting after the poll interval, and
+	// either gives up at the deadline fixed by its generation's first wait.
+	var firstOrNext, deadline float64
+	if e.AwaitReceipt {
+		policy, waits := outbound.ReceiptPolicyOf(w.Intent.Provider)
+		if !waits {
+			return outboundContractf("commitment %s of %s was put to waiting, and the provider does not wait",
+				w.Intent.ID, w.Intent.Provider)
+		}
+		firstOrNext = policy.FirstWait.Seconds()
+		if w.Intent.Status == outbound.StatusAwaitingReceipt {
+			firstOrNext = policy.PollInterval.Seconds()
+		}
+		deadline = policy.Deadline.Seconds()
+	}
+
+	// The soonest a retry may come is the provider's, applied after the
+	// family's curve and its jitter: a call whose answer was lost, tried again
+	// two seconds later, is a second real call.
+	retry := w.Backoff
+	if floor := outbound.RetryFloorOf(w.Intent.Provider); retry < floor {
+		retry = floor
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE outbound_intents SET
 			status = $2,
@@ -1496,6 +1527,33 @@ func applyTransitionTx(ctx context.Context, tx *sql.Tx, w transitionWrite) error
 				WHEN $14 AND $16 THEN TRUE ELSE final_revision_applied END,
 			accepted_duplicate_risk = CASE WHEN $17 THEN TRUE ELSE accepted_duplicate_risk END,
 			expires_at = COALESCE($18, expires_at),
+			-- The wait: asked about next at the family's interval, given up on
+			-- at the deadline its generation's first wait fixed. A new
+			-- generation waits afresh; anything that is not waiting has no
+			-- time to be asked at.
+			receipt_timeout_at = CASE
+				WHEN $20 THEN now() + make_interval(secs => $21)
+				WHEN $2 <> 'awaiting_receipt' THEN NULL
+				ELSE receipt_timeout_at END,
+			receipt_deadline = CASE
+				WHEN $6 THEN NULL
+				WHEN $20 THEN COALESCE(receipt_deadline, now() + make_interval(secs => $22))
+				ELSE receipt_deadline END,
+			obligation_withdrawn_at = CASE
+				WHEN $23 THEN COALESCE(obligation_withdrawn_at, now())
+				ELSE obligation_withdrawn_at END,
+			obligation_withdrawn_reason = CASE
+				WHEN $23 AND obligation_withdrawn_at IS NULL THEN $24
+				ELSE obligation_withdrawn_reason END,
+			obligation_withdrawn_actor = CASE
+				WHEN $23 AND obligation_withdrawn_at IS NULL THEN $25
+				ELSE obligation_withdrawn_actor END,
+			-- Leaving pending ends a capacity wait. Staying pending does not:
+			-- a transient refusal is still pending, and the writer of that
+			-- refusal clears the column itself.
+			capacity_wait_since = CASE
+				WHEN $2 <> 'pending' THEN NULL
+				ELSE capacity_wait_since END,
 			updated_at = now()
 		WHERE id = $1`,
 		w.Intent.ID, string(w.Transition.To),
@@ -1503,9 +1561,11 @@ func applyTransitionTx(ctx context.Context, tx *sql.Tx, w transitionWrite) error
 		e.NewGeneration,
 		e.StoreReceipt, nullableJSON(w.Receipt),
 		e.ResetFailureStreak, e.BumpFailureStreak,
-		e.ScheduleRetry, w.Backoff.Seconds(), e.ScheduleNow,
+		e.ScheduleRetry, retry.Seconds(), e.ScheduleNow,
 		e.ApplyRevision, w.AppliedRevision, w.AttemptIsFinal, e.RecordDuplicateRisk,
 		w.NewExpires, nilIfEmpty(w.ReceiptRef),
+		e.AwaitReceipt, firstOrNext, deadline,
+		e.WithdrawObligation, nilIfEmpty(w.Reason), w.Actor.Ref(),
 	); err != nil {
 		return fmt.Errorf("apply %s to commitment %s: %w", w.Transition.Row, w.Intent.ID, err)
 	}
@@ -1527,7 +1587,7 @@ func applyTransitionTx(ctx context.Context, tx *sql.Tx, w transitionWrite) error
 	if !w.Intent.GroupBound() {
 		return nil
 	}
-	return groupEffectsTx(ctx, tx, w.Intent, w.Transition)
+	return groupEffectsTx(ctx, tx, w.Intent, w.Transition, w.Reason)
 }
 
 // appendTransitionEventTx records the lifecycle events a transition produces -
@@ -1543,6 +1603,12 @@ func appendTransitionEventTx(ctx context.Context, tx *sql.Tx, w transitionWrite)
 		// attempt is ever made afterwards.
 		if err := appendIntentEventTx(ctx, tx, w.Intent.ID, nextEventSeq,
 			"generation_started", w.Reason, w.Actor); err != nil {
+			return err
+		}
+	}
+	if e.WithdrawObligation && !w.Intent.ObligationWithdrawn {
+		if err := appendIntentEventTx(ctx, tx, w.Intent.ID, nextEventSeq,
+			"obligation_withdrawn", w.Reason, w.Actor); err != nil {
 			return err
 		}
 	}
@@ -1563,17 +1629,23 @@ func appendTransitionEventTx(ctx context.Context, tx *sql.Tx, w transitionWrite)
 // groupEffectsTx writes what a transition means for the alert group: its
 // history, and the one status move a delivery is allowed to make.
 func groupEffectsTx(ctx context.Context, tx *sql.Tx, intent outbound.Intent,
-	transition outbound.Transition) error {
+	transition outbound.Transition, reason string) error {
 
 	alertGroupID := intent.AlertGroupID
-	if message, eventType, ok := timelineFor(transition); ok {
+	if message, eventType, ok := timelineFor(transition, reason); ok {
+		about := map[string]string{
+			"intent_id":   intent.ID,
+			"provider":    intent.Provider,
+			"target_kind": string(intent.TargetKind),
+			"target_ref":  intent.TargetRef,
+		}
+		// The covering call, as it was when this row was written. Not read
+		// from the slot: that owner moves on to the next call.
+		if transition.CoveredByIntentID != "" {
+			about["covered_by_intent_id"] = transition.CoveredByIntentID
+		}
 		if err := addTimelineWithTx(ctx, tx, alertGroupID, eventType, message, "system",
-			map[string]string{
-				"intent_id":   intent.ID,
-				"provider":    intent.Provider,
-				"target_kind": string(intent.TargetKind),
-				"target_ref":  intent.TargetRef,
-			}); err != nil {
+			about); err != nil {
 			return err
 		}
 	}
@@ -1596,8 +1668,9 @@ func groupEffectsTx(ctx context.Context, tx *sql.Tx, intent outbound.Intent,
 }
 
 // timelineFor turns a transition into the line the alert's history gets.
-func timelineFor(t outbound.Transition) (string, model.TimelineEventType, bool) {
-	return timelineLine(t.Effects.Timeline)
+// reason is the preparation's class, and only a no_contact line uses it.
+func timelineFor(t outbound.Transition, reason string) (string, model.TimelineEventType, bool) {
+	return timelineLine(t.Effects.Timeline, reason)
 }
 
 // timelineLine is the wording of every effect, in one place. Set-based paths
@@ -1606,12 +1679,30 @@ func timelineFor(t outbound.Transition) (string, model.TimelineEventType, bool) 
 //
 // The wording of a success is deliberate: "sent" and "assumed delivered" are
 // different claims, and only one of them is about the world.
-func timelineLine(kind outbound.TimelineKind) (string, model.TimelineEventType, bool) {
+//
+// reason names why a no_contact line had nobody to reach. Every other kind
+// ignores it.
+func timelineLine(kind outbound.TimelineKind, reason string) (string, model.TimelineEventType, bool) {
 	switch kind {
 	case outbound.TimelineSent:
 		return "Notification sent", model.TimelineEventNotificationSent, true
-	case outbound.TimelineDelivered:
-		return "Notification delivered", model.TimelineEventNotificationSent, true
+	case outbound.TimelineProviderConfirmed:
+		// For a call: put through and ended, answered or not. Not "heard" -
+		// no provider can say that.
+		return "Notification confirmed by the provider", model.TimelineEventNotificationSent, true
+	case outbound.TimelineHandedOver:
+		return "Notification handed to the provider; waiting to hear what became of it",
+			model.TimelineEventNotificationSent, true
+	case outbound.TimelineNoContact:
+		return noContactLine(reason), model.TimelineEventNotificationFailed, true
+	case outbound.TimelineCoalesced:
+		// The person's phone rang, or may have, moments ago, and the slot
+		// covers this call with that one. It says when, not that it was heard.
+		return "Not called again: this person was called within the last few minutes",
+			model.TimelineEventNotificationSent, true
+	case outbound.TimelineNotPlaced:
+		return "The provider could not place the notification; trying again",
+			model.TimelineEventNotificationFailed, true
 	case outbound.TimelineAssumedAccepted:
 		return "Notification assumed delivered: the provider never confirmed, and the risk was accepted",
 			model.TimelineEventNotificationSent, true
@@ -1630,6 +1721,22 @@ func timelineLine(kind outbound.TimelineKind) (string, model.TimelineEventType, 
 			model.TimelineEventNotificationFailed, true
 	default:
 		return "", "", false
+	}
+}
+
+// noContactLine names which of the three reasons a call had nobody to reach.
+// A reason this build does not know keeps the older sentence: it does not
+// invent a fourth cause.
+func noContactLine(reason string) string {
+	switch reason {
+	case keys.CallReasonNoNumber:
+		return "A notification had nobody to reach: no phone number"
+	case keys.CallReasonUnverified:
+		return "A notification had nobody to reach: the phone number is not verified"
+	case keys.CallReasonNotCovered:
+		return "A notification had nobody to reach: no phone provider covers the number"
+	default:
+		return "A notification had nobody to reach: no verified contact the provider can use"
 	}
 }
 
@@ -2004,8 +2111,8 @@ func checkedSnapshot(raw []byte, revision int64, schemaVersion int, digest []byt
 // IntentJournal reads everything known about one commitment, in the order it
 // happened.
 //
-// One repeatable-read transaction, and read-only. Four separate reads would be
-// four different instants: with a delivery finishing between them the answer
+// One repeatable-read transaction, and read-only. Separate reads would be
+// different instants: with a delivery finishing between them the answer
 // could hold a commitment that is still sending and the attempt that finished
 // it, which is not a state the system was ever in - and this is the read people
 // reach for precisely when they are trying to establish what really happened.
@@ -2035,10 +2142,49 @@ func (s *Store) IntentJournal(ctx context.Context, intentID string) (*outbound.J
 	if journal.Observations, err = journalObservationsTx(ctx, tx, intentID); err != nil {
 		return nil, err
 	}
+	if journal.Effects, err = journalEffectsTx(ctx, tx, intentID); err != nil {
+		return nil, err
+	}
 	if journal.Events, err = journalEventsTx(ctx, tx, intentID); err != nil {
 		return nil, err
 	}
 	return journal, tx.Commit()
+}
+
+// journalEffectsTx reads the external objects this commitment made. The
+// provider's id and the state are the call. revoke_requested_at is the other
+// fact: the provider accepted a request to take it back, which does not say
+// the call was withdrawn.
+func journalEffectsTx(ctx context.Context, tx *sql.Tx,
+	intentID string) ([]outbound.EffectRecord, error) {
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.attempt_id, e.external_ref, e.state, e.revoke_requested_at, e.updated_at
+		FROM outbound_effects e
+		JOIN outbound_attempts a ON a.id = e.attempt_id
+		WHERE e.intent_id = $1
+		ORDER BY a.attempt_no`, intentID)
+	if err != nil {
+		return nil, fmt.Errorf("read the external calls of %s: %w", intentID, err)
+	}
+	defer rows.Close()
+
+	var effects []outbound.EffectRecord
+	for rows.Next() {
+		var (
+			e        outbound.EffectRecord
+			revokeAt sql.NullTime
+		)
+		if err := rows.Scan(&e.AttemptID, &e.ExternalRef, &e.State, &revokeAt, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if revokeAt.Valid {
+			at := revokeAt.Time
+			e.RevokeRequestedAt = &at
+		}
+		effects = append(effects, e)
+	}
+	return effects, rows.Err()
 }
 
 func journalAttemptsTx(ctx context.Context, tx *sql.Tx,

@@ -85,10 +85,22 @@ type addressBook interface {
 	GetIdentitiesForUsers(userIDs []string) (map[string][]*model.ExternalIdentity, error)
 }
 
+// callFacts is the phone fact taken at admission, per person.
+//
+// Nil on the builder means this admission does not carry the fact and stays
+// on payload schema 1. A process whose store can answer always sets one: an
+// announcement that forgot to look would go out with no line, which reads as
+// "calls will reach you". A read that fails is an error, never an empty
+// reason. An empty reason is the statement that calls will reach the person.
+type callFacts interface {
+	Reasons(userIDs []string) (map[string]string, error)
+}
+
 // announcementBuilder turns one detected transition into one admission.
 type announcementBuilder struct {
 	identities addressBook
 	providers  providerLookup
+	calls      callFacts
 }
 
 // build assembles the admission for one shift change.
@@ -136,7 +148,7 @@ func (b announcementBuilder) build(sc schedulerender.ScheduleOnCall, kind string
 		}
 	}
 
-	admission, err := keys.HandoffBatch{
+	batch := keys.HandoffBatch{
 		Occurrence:         announcementOccurrence(announced, sc.ScheduleID, next),
 		TeamName:           teamName,
 		Timezone:           sc.Timezone,
@@ -146,7 +158,15 @@ func (b announcementBuilder) build(sc schedulerender.ScheduleOnCall, kind string
 		GrammarVersion:     keys.GrammarV1,
 		FingerprintVersion: keys.CurrentBatchFingerprintVersion(),
 		Recipients:         recipients,
-	}.Admit()
+	}
+	if b.calls != nil && len(recipients) > 0 {
+		reach, err := b.callReach(recipients)
+		if err != nil {
+			return outbound.Batch{}, nil, err
+		}
+		batch.CallReach = reach
+	}
+	admission, err := batch.Admit()
 	if err != nil {
 		return outbound.Batch{}, nil, fmt.Errorf("build the announcement for schedule %s: %w",
 			sc.ScheduleID, err)
@@ -157,6 +177,34 @@ func (b announcementBuilder) build(sc schedulerender.ScheduleOnCall, kind string
 		Context:   outbound.AnnouncingShiftChange(),
 		Actor:     outbound.ActorNotifier,
 	}, left, nil
+}
+
+// callReach asks once for the people who will actually be told, and refuses a
+// map that omits one of them. An omitted person would be admitted with no
+// fact, or with an empty reason that says calls will reach them.
+func (b announcementBuilder) callReach(recipients []keys.HandoffRecipient) (map[string]string, error) {
+	seen := make(map[string]bool, len(recipients))
+	ids := make([]string, 0, len(recipients))
+	for _, r := range recipients {
+		if seen[r.UserID] {
+			continue
+		}
+		seen[r.UserID] = true
+		ids = append(ids, r.UserID)
+	}
+	reasons, err := b.calls.Reasons(ids)
+	if err != nil {
+		return nil, fmt.Errorf("read whether calls will reach the incoming shift: %w", err)
+	}
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		reason, ok := reasons[id]
+		if !ok {
+			return nil, fmt.Errorf("no call fact for %s", id)
+		}
+		out[id] = reason
+	}
+	return out, nil
 }
 
 // reachableThrough is the providers that can carry this announcement to one

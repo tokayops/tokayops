@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/tokayops/tokayops/internal/model"
+	"github.com/tokayops/tokayops/internal/outbound/keys"
 )
 
 // The boundary the builder exists to hold: who can be reached, who cannot, and
@@ -256,5 +257,99 @@ func TestTheAnnouncementIsAboutTheScheduleItWasBuiltFrom(t *testing.T) {
 	}
 	if batch.Admission.BatchKey == elsewhere.Admission.BatchKey {
 		t.Fatalf("two schedules share the claim %q", batch.Admission.BatchKey)
+	}
+}
+
+// fakeCalls answers with the reasons a test stored, or refuses to answer.
+type fakeCalls struct {
+	reasons map[string]string
+	err     error
+	asked   []string
+}
+
+func (f *fakeCalls) Reasons(userIDs []string) (map[string]string, error) {
+	f.asked = append([]string(nil), userIDs...)
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make(map[string]string, len(userIDs))
+	for _, id := range userIDs {
+		if reason, ok := f.reasons[id]; ok {
+			out[id] = reason
+		}
+	}
+	return out, nil
+}
+
+// TestTheCallFactIsSnapshottedOntoTheAnnouncement. The reason is about the
+// person, so two channels get one fact, and a later confirmation of the
+// number does not rewrite what was admitted.
+func TestTheCallFactIsSnapshottedOntoTheAnnouncement(t *testing.T) {
+	calls := &fakeCalls{reasons: map[string]string{"bob": keys.CallReasonUnverified}}
+	b := builderOver(map[string][]*model.ExternalIdentity{
+		"bob": {identity("telegram", "T-BOB"), identity("slack", "S-BOB")},
+	})
+	b.calls = calls
+
+	batch, _, err := b.build(rotationDuty("sched-1", "g-b", "bob"), kindHandoff,
+		[]string{"bob"}, observe(rotationDuty("sched-1", "g-b", "bob")), "Backend")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(batch.Admission.Commitments) != 2 {
+		t.Fatalf("admitted %d commitments", len(batch.Admission.Commitments))
+	}
+	for _, c := range batch.Admission.Commitments {
+		payload, ok := c.Payload.(keys.HandoffPayloadV2)
+		if !ok {
+			t.Fatalf("the announcement carries a %T", c.Payload)
+		}
+		if payload.SchemaVersion() != 2 || payload.CallReason != keys.CallReasonUnverified {
+			t.Fatalf("schema %d reason %q", payload.SchemaVersion(), payload.CallReason)
+		}
+	}
+	if len(calls.asked) != 1 || calls.asked[0] != "bob" {
+		t.Fatalf("asked %v, want the person once", calls.asked)
+	}
+}
+
+// TestAFailedCallReadIsNotAnEmptyReason. An empty reason says calls will
+// reach the person. A lookup that failed has not earned that, and admitting
+// it would hold the occurrence so the real announcement could never follow.
+func TestAFailedCallReadIsNotAnEmptyReason(t *testing.T) {
+	b := builderOver(map[string][]*model.ExternalIdentity{
+		"bob": {identity("slack", "S-BOB")},
+	})
+	b.calls = &fakeCalls{err: errors.New("connection reset")}
+
+	batch, left, err := b.build(rotationDuty("sched-1", "g-b", "bob"), kindHandoff,
+		[]string{"bob"}, observe(rotationDuty("sched-1", "g-b", "bob")), "Backend")
+	if err == nil {
+		t.Fatal("a failed call read produced an announcement")
+	}
+	if !strings.Contains(err.Error(), "connection reset") {
+		t.Errorf("the failure does not say what went wrong: %v", err)
+	}
+	if batch.Admission.BatchKey != "" || left != nil {
+		t.Errorf("a failed read produced %+v and %+v", batch, left)
+	}
+}
+
+// TestAnAnnouncementWithoutACallBookStaysOnSchemaOne. The tests that admit
+// through a store with no phone book are about the shift change, and their
+// payloads stay the shape those tests were written against.
+func TestAnAnnouncementWithoutACallBookStaysOnSchemaOne(t *testing.T) {
+	b := builderOver(map[string][]*model.ExternalIdentity{
+		"bob": {identity("slack", "S-BOB")},
+	})
+	batch, _, err := b.build(rotationDuty("sched-1", "g-b", "bob"), kindHandoff,
+		[]string{"bob"}, observe(rotationDuty("sched-1", "g-b", "bob")), "Backend")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	payload, ok := batch.Admission.Commitments[0].Payload.(keys.HandoffPayloadV1)
+	if !ok || payload.SchemaVersion() != 1 {
+		t.Fatalf("the announcement carries a %T at schema %d",
+			batch.Admission.Commitments[0].Payload, batch.Admission.Commitments[0].PayloadSchemaVersion)
 	}
 }

@@ -413,10 +413,25 @@ type BeginAttemptRequest struct {
 	// is not the one who gets to decide that.
 	BoundEndpoint string
 
+	// BoundContext is the context the channel proposes for the generation, by
+	// the same rule as the address: kept when the generation opens, ignored
+	// inside one.
+	BoundContext BoundContext
+
+	// Capacity is what the account of a call allows. A call is begun only
+	// with it: the store reserves the account's room before the request goes
+	// out, so the provider never queues what this system has not counted.
+	Capacity *CallCapacity
+
 	// ErrorClass and Summary describe a preparation that failed, and are what
 	// the journal keeps instead of an attempt.
 	ErrorClass string
 	Summary    string
+
+	// CoveredByIntentID names the commitment a coalesced call is covered by.
+	// The store fills it from the slot's owner in the transaction that writes
+	// the timeline row. It is not taken from Summary.
+	CoveredByIntentID string
 }
 
 // What the attempt IS - create or change, which operation, which revision - is
@@ -457,6 +472,14 @@ const (
 	BeginUncertain BeginOutcome = "uncertain_begin"
 
 	BeginNotFound BeginOutcome = "not_found"
+
+	// BeginCoalesced: the person was called within the window, and this call
+	// ended as covered by that one.
+	BeginCoalesced BeginOutcome = "coalesced"
+
+	// BeginWaiting: the person's call slot or the account's capacity is held,
+	// and the commitment goes back to the queue untouched.
+	BeginWaiting BeginOutcome = "waiting"
 )
 
 // BeginAttemptResult is what the worker needs to make the call: the attempt it
@@ -729,6 +752,24 @@ type Observation struct {
 	CompletionFingerprintVersion int
 }
 
+// EffectRecord is an external object an attempt made: the provider's id for
+// it, and what became of it.
+//
+// RevokeRequestedAt is a separate fact from State. It means the provider
+// accepted a request to take the call back. State says what the call then
+// did, and a call that happened after that request is not withdrawn.
+type EffectRecord struct {
+	AttemptID   string
+	ExternalRef string
+	State       EffectState
+	// RevokeRequestedAt is set when the provider accepted the request, and
+	// stays set whatever the call's later state is.
+	RevokeRequestedAt *time.Time
+	// UpdatedAt is when the effect was last folded, which is when the journal
+	// places the line.
+	UpdatedAt time.Time
+}
+
 // IntentEvent is one thing that happened to a commitment without a network call
 // being involved.
 type IntentEvent struct {
@@ -747,14 +788,16 @@ type IntentEvent struct {
 }
 
 // Journal is everything the system knows about one commitment: what it is, what
-// was attempted, what came back late, and what people did to it.
+// was attempted, what came back late, what external object that made, and what
+// people did to it.
 //
 // It exists as one read because that is the question anybody actually asks - of
 // a delivery that did not arrive, of an audit, of a support request - and
-// answering it from three separate calls invites answering it from two.
+// answering it from separate calls invites answering it from two.
 type Journal struct {
 	Intent       Intent
 	Attempts     []AttemptRecord
 	Observations []Observation
+	Effects      []EffectRecord
 	Events       []IntentEvent
 }

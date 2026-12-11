@@ -245,8 +245,11 @@ func (p HandoffPayloadV1) validate() error {
 	return nil
 }
 
-// DecodeHandoffPayloadV1 reads a STORED handover payload, and is the only way
-// to do it. Strict on both halves, for the reasons the escalation decoder gives.
+// DecodeHandoffPayloadV1 reads a STORED schema 1 handover payload. Strict on
+// both halves, for the reasons the escalation decoder gives. A schema 2 row
+// is not a schema 1 row with an extra field to ignore: this function refuses
+// it before it looks at the bytes, which is how a build that only knows
+// version 1 leaves version 2 where it is.
 func DecodeHandoffPayloadV1(schemaVersion int, raw []byte) (HandoffPayloadV1, error) {
 	var payload HandoffPayloadV1
 	if schemaVersion != payload.SchemaVersion() {
@@ -294,6 +297,130 @@ func (p HandoffPayloadV1) encode(buf *bytes.Buffer) error {
 	encStr(buf, string(p.Target.Kind))
 	encStr(buf, p.Target.Ref)
 	return nil
+}
+
+// The reasons a call will not reach the person an announcement is about.
+//
+// Empty is the other answer this schema can carry: the fact was taken, and
+// calls will reach them. A value outside the set is a build that learned a
+// reason this one has no sentence for. It is refused and not stored. Storing
+// it as a blank would say the opposite of what was true.
+const (
+	CallReasonNoNumber   = "no_number"
+	CallReasonUnverified = "unverified"
+	CallReasonNotCovered = "not_covered"
+)
+
+// CallUnreachableSentence is the line a channel adds when the announcement
+// carries a reason. Empty when there is nothing to add, including a reason
+// this build does not know: the decoder refuses those before a channel draws
+// anything, and a channel that asked anyway must not invent a line.
+//
+// One sentence per reason, and the same words in every channel. A person on
+// Slack and Telegram reads one fact, and a channel that paraphrased it would
+// be a second fact.
+func CallUnreachableSentence(reason string) string {
+	switch reason {
+	case CallReasonNoNumber:
+		return "A phone number is not on your profile, so calls will not reach you."
+	case CallReasonUnverified:
+		return "Your phone number is not confirmed, so calls will not reach you."
+	case CallReasonNotCovered:
+		return "No call integration covers your number, so calls will not reach you."
+	default:
+		return ""
+	}
+}
+
+// HandoffPayloadV2 is the announcement since the call fact joined it.
+//
+// The shape is version 1 and then one field. Version 1's encoder is left
+// alone: its bytes are already admitted, and a digest taken over them has to
+// come out the same. This encoder writes those fields in that order and then
+// the reason, including when the reason is empty. Empty and absent would
+// otherwise be one digest, and an announcement that looked and found the
+// person reachable would be indistinguishable from one that had not looked.
+type HandoffPayloadV2 struct {
+	HandoffPayloadV1
+	CallReason string `json:"call_reason"`
+}
+
+// SchemaVersion is the payload schema this shape belongs to.
+func (p HandoffPayloadV2) SchemaVersion() int { return 2 }
+
+func (p HandoffPayloadV2) validate() error {
+	if err := p.HandoffPayloadV1.validate(); err != nil {
+		return err
+	}
+	switch p.CallReason {
+	case "", CallReasonNoNumber, CallReasonUnverified, CallReasonNotCovered:
+		return nil
+	default:
+		return contractf("a handover payload with a call reason %q this build does not know",
+			p.CallReason)
+	}
+}
+
+// DecodeHandoffPayloadV2 reads a STORED version 2 payload, as strictly as the
+// version 1 reader reads its own.
+func DecodeHandoffPayloadV2(schemaVersion int, raw []byte) (HandoffPayloadV2, error) {
+	var payload HandoffPayloadV2
+	if schemaVersion != payload.SchemaVersion() {
+		return payload, contractf("payload schema %d is not one this build renders",
+			schemaVersion)
+	}
+	if err := decodeStoredPayload(raw, &payload); err != nil {
+		return payload, err
+	}
+	payload.GridSlotStart = payload.GridSlotStart.UTC()
+	payload.AssignmentStart = payload.AssignmentStart.UTC()
+	payload.AssignmentEnd = payload.AssignmentEnd.UTC()
+	if err := payload.validate(); err != nil {
+		return payload, err
+	}
+	return payload, nil
+}
+
+func (p HandoffPayloadV2) encode(buf *bytes.Buffer) error {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	// The version 1 order, written out again rather than by calling that
+	// encoder. Calling it would be one edit away from changing the bytes a
+	// schema 1 digest is taken over.
+	encStr(buf, string(p.Kind))
+	encStr(buf, p.TeamName)
+	encStr(buf, p.ScheduleID)
+	encStr(buf, p.Timezone)
+	enc(buf, int64Bytes(p.GridSlotStart.UTC().UnixNano()))
+	enc(buf, int64Bytes(p.AssignmentStart.UTC().UnixNano()))
+	enc(buf, int64Bytes(p.AssignmentEnd.UTC().UnixNano()))
+	encStr(buf, string(p.Target.Kind))
+	encStr(buf, p.Target.Ref)
+	encStr(buf, p.CallReason)
+	return nil
+}
+
+// DecodeHandoffPayload reads a stored handover payload of either schema into
+// the shape this build draws a message from.
+//
+// A version 1 row has no call fact. It draws with an empty reason, which adds
+// no line: the announcement says what it said when it was admitted. A version
+// this build does not know is refused, not guessed at.
+func DecodeHandoffPayload(schemaVersion int, raw []byte) (HandoffPayloadV2, error) {
+	switch schemaVersion {
+	case HandoffPayloadV1{}.SchemaVersion():
+		older, err := DecodeHandoffPayloadV1(schemaVersion, raw)
+		if err != nil {
+			return HandoffPayloadV2{}, err
+		}
+		return HandoffPayloadV2{HandoffPayloadV1: older}, nil
+	case HandoffPayloadV2{}.SchemaVersion():
+		return DecodeHandoffPayloadV2(schemaVersion, raw)
+	default:
+		return HandoffPayloadV2{}, contractf(
+			"payload schema %d is not one this build renders", schemaVersion)
+	}
 }
 
 // HandoffRecipient is one person, through one channel, and nothing about the
@@ -359,6 +486,15 @@ type HandoffBatch struct {
 	GrammarVersion     int
 	FingerprintVersion int
 	Recipients         []HandoffRecipient
+
+	// CallReach is the phone fact for each person, taken when the announcement
+	// was admitted. Nil means this admission does not carry the fact, and the
+	// payload stays on schema 1. A non-nil map writes schema 2, and every
+	// recipient has to be in it: an empty reason is the statement that calls
+	// will reach that person, so a missing entry is a refusal rather than a
+	// guess. The reason is about the person, which is why it is keyed by user
+	// id and not carried on the recipient beside the event.
+	CallReach map[string]string
 }
 
 // deadline is when every announcement of this shift change stops being worth
@@ -387,6 +523,48 @@ func (b HandoffBatch) announcementFor(userID string) HandoffPayloadV1 {
 		AssignmentEnd:   b.AssignmentEnd.UTC(),
 		Target:          Target{Kind: TargetUser, Ref: userID},
 	}
+}
+
+// handoffTarget is who a handover payload is written for.
+//
+// Both schemas carry it, and the commitment's own columns are filled from it
+// so the two cannot be supplied separately.
+func handoffTarget(payload Payload) (Target, error) {
+	switch p := payload.(type) {
+	case HandoffPayloadV1:
+		return p.Target, nil
+	case HandoffPayloadV2:
+		return p.Target, nil
+	default:
+		return Target{}, contractf("a handover payload of %T", payload)
+	}
+}
+
+// payloadFor is the payload one recipient is admitted with.
+//
+// Without a call fact that is the schema 1 announcement. With one it is
+// schema 2, and the reason is the one the batch was given for this person.
+// A person missing from that map is refused: the alternative is an empty
+// reason, which says calls will reach them.
+func (b HandoffBatch) payloadFor(userID string) (Payload, error) {
+	base := b.announcementFor(userID)
+	if b.CallReach == nil {
+		if err := base.validate(); err != nil {
+			return nil, err
+		}
+		return base, nil
+	}
+	reason, ok := b.CallReach[userID]
+	if !ok {
+		return nil, contractf(
+			"an announcement to %s with no call fact; an empty reason would say calls will reach them",
+			userID)
+	}
+	payload := HandoffPayloadV2{HandoffPayloadV1: base, CallReason: reason}
+	if err := payload.validate(); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // Admit derives every identity in one pass, exactly as an escalation does.
@@ -441,8 +619,12 @@ func (b HandoffBatch) Admit() (Admission, error) {
 				"an announcement to %s about a shift change that is not theirs", r.UserID)
 		}
 
-		payload := b.announcementFor(r.UserID)
-		if err := payload.validate(); err != nil {
+		payload, err := b.payloadFor(r.UserID)
+		if err != nil {
+			return Admission{}, err
+		}
+		target, err := handoffTarget(payload)
+		if err != nil {
 			return Admission{}, err
 		}
 
@@ -465,7 +647,7 @@ func (b HandoffBatch) Admit() (Admission, error) {
 			Kind:            KindHandoff,
 			GrammarVersion:  b.GrammarVersion,
 			Provider:        r.Provider,
-			Target:          payload.Target,
+			Target:          target,
 			Operation:       OperationSend,
 			Editable:        false,
 			Content:         content,
@@ -482,7 +664,7 @@ func (b HandoffBatch) Admit() (Admission, error) {
 		admitted = append(admitted, AdmittedCommitment{
 			IdempotencyKey:       key,
 			Provider:             r.Provider,
-			Target:               payload.Target,
+			Target:               target,
 			Editable:             false,
 			Operation:            OperationSend,
 			CompletionMode:       r.CompletionMode,
