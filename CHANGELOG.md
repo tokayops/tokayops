@@ -19,6 +19,11 @@ Converts to Apache-2.0 on 2028-12-11.
   session.** Changing the profile, linking or unlinking Slack and Telegram, and
   listing, creating or revoking API tokens answered an API token with 403 and
   then did what was asked anyway. The refusal now stops the request.
+- **Go 1.26.12, echo 4.16.6, `x/net` 0.65.0 and `go-jose` 4.1.9**, with the
+  `x/` modules they need brought up with them, for the vulnerabilities the
+  weekly scan reported: among them Echo's rejected WebSocket upgrades that
+  bypassed route-level access controls, and the standard library's `net/http`,
+  `crypto/tls`, `crypto/x509` and `html/template` fixes.
 
 ### Upgrade notes
 
