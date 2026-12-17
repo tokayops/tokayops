@@ -788,25 +788,23 @@ test.describe('modal session', () => {
       await page.locator('.view-schedule-btn').click();
 
       const note = page.locator('.call-reach-note');
-      await expect(note).toHaveText('1 of 1 will not take a call.');
+      const trigger = note.getByRole('button');
+      await expect(trigger).toHaveText('L1 responder can’t receive calls');
+      await trigger.hover();
+      const tip = note.getByRole('tooltip');
+      await expect(tip).toContainText('User u1');
+      await expect(tip).toContainText('No phone number added');
+      await trigger.focus();
+      await trigger.press('Escape');
+      await expect(tip).toBeHidden();
+      await trigger.click();
+      await expect(tip).toBeVisible();
       await expect(note).toHaveClass(/call-reach-attention/);
       await expect(note).not.toHaveClass(/policy-builder-alert/);
       await expect(page.locator('.call-reach-line')).toHaveCount(0);
       expect(await reachAsks(page)).toEqual([['u1']]);
 
-      // Between the header and the days, and nowhere above them.
-      const placed = await page.evaluate(() => {
-        const header = document.querySelector('.calendar-header')!;
-        const isNote = (element: Element | null) =>
-          !!element?.classList.contains('call-reach-note');
-        return {
-          after: isNote(header.nextElementSibling),
-          before: isNote(header.previousElementSibling),
-          aboveDays: isNote(document.querySelector('.calendar-list')!.previousElementSibling),
-          notes: document.querySelectorAll('.call-reach-note').length,
-        };
-      });
-      expect(placed).toEqual({ after: true, before: false, aboveDays: true, notes: 1 });
+      await expect(page.locator('.calendar-header > .call-reach-note:last-child')).toHaveCount(1);
     });
 
   test('the review step counts who will not take a call only where a policy calls the schedule',
@@ -840,7 +838,17 @@ test.describe('modal session', () => {
       await page.locator('#schedule-form-submit').click();
 
       const note = page.locator('.schedule-preview .call-reach-note');
-      await expect(note).toHaveText('1 of 1 will not take a call.');
+      const trigger = note.getByRole('button');
+      await expect(trigger).toHaveText('L1 responder can’t receive calls');
+      await trigger.hover();
+      const tip = note.getByRole('tooltip');
+      await expect(tip).toContainText('User u1');
+      await expect(tip).toContainText('No phone number added');
+      await trigger.focus();
+      await trigger.press('Escape');
+      await expect(tip).toBeHidden();
+      await trigger.click();
+      await expect(tip).toBeVisible();
       await expect(note).toHaveClass(/call-reach-attention/);
       await expect(note).not.toHaveClass(/policy-builder-alert/);
       await expect(page.locator('.call-reach-line')).toHaveCount(0);

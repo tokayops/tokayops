@@ -156,7 +156,7 @@ async function renderCalendar(session, view) {
         if (session.closed) return;
 
         modalContent.innerHTML = monthlyScheduleCalendar(render, now, view.timezone, names);
-        showCallReach(modalContent, scheduleCallPeople(render));
+        showCallReach(modalContent, scheduleCallPeople(render), names);
 
         initTimezonePicker('calendar-timezone-select', {
             selected: view.timezone,
@@ -182,12 +182,12 @@ async function renderCalendar(session, view) {
 }
 
 // People drawn on L1 in the open range, not whoever is on duty this minute.
-// A caption under the calendar's header, and none where no policy calls the
+// A caption in the calendar's header, and none where no policy calls the
 // schedule.
-function showCallReach(root, ids) {
+function showCallReach(root, ids, names) {
     const header = root.querySelector('.calendar-header');
     if (!header || !ids.length) return;
-    header.after(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds)));
+    header.append(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds), names));
 }
 
 // ========================================

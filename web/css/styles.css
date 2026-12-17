@@ -5105,18 +5105,20 @@ body::before {
     overflow-y: auto;
 }
 
-.calendar-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
+.monthly-calendar .calendar-header {
+    flex-wrap: wrap;
+    gap: 10px var(--space-md);
     margin-bottom: var(--space-md);
-    padding-bottom: var(--space-sm);
-    border-bottom: 1px solid var(--border-color);
+    padding: 12px var(--space-md);
+    background: var(--glass-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
 }
 
 .calendar-legend {
     display: flex;
-    gap: var(--space-md);
+    flex-wrap: wrap;
+    gap: var(--space-sm);
 }
 
 .calendar-timezone {
@@ -5127,7 +5129,7 @@ body::before {
     color: var(--text-muted);
 }
 
-.calendar-timezone i {
+.calendar-timezone :is(i, svg) {
     width: 14px;
     height: 14px;
 }
@@ -6063,58 +6065,123 @@ body::before {
     height: 18px;
 }
 
-/* display:flex on the alert box and the caption beats the user-agent [hidden]
-   rule. */
-.policy-call-warnings[hidden],
-.call-reach-line[hidden],
-.call-reach-note[hidden] {
-    display: none;
-}
-
-.policy-call-warnings {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-}
-
-.call-reach-line {
-    margin: 12px 0 0;
-    font-size: 0.9rem;
-    color: var(--text-muted);
-}
-
-.call-reach-line.policy-builder-alert {
-    margin-bottom: 0;
-    color: inherit;
-}
-
-/* A schedule's count is a caption, not a box. It is marked, by a status dot,
-   only when somebody will be missed or the check failed. */
-.call-reach-note {
-    display: flex;
-    align-items: center;
-    gap: var(--space-xs);
+.step-call-notes {
+    grid-column: 2 / -1;
+    align-self: center;
+    color: var(--text-secondary);
     font-size: 0.8125rem;
-    color: var(--text-muted);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 
-.call-reach-note.call-reach-attention {
+.step-call-reach:not([hidden]) + .policy-call-warnings {
+    margin-top: var(--space-xs);
+}
+
+.call-reach-note {
+    position: relative;
+    width: fit-content;
+    max-width: 100%;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+}
+
+.call-reach-attention {
     color: var(--text-primary);
 }
 
-.call-reach-note.call-reach-attention::before {
-    content: '';
-    flex-shrink: 0;
-    width: 8px;
-    height: 8px;
+.call-reach-attention::before {
+    content: '!';
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    margin-right: 6px;
+    border: 1.5px solid var(--severity-warning);
+    color: var(--severity-warning);
     border-radius: 50%;
-    background: var(--severity-warning);
+    font: 700 11px/1 sans-serif;
+    vertical-align: 1px;
 }
 
-/* Under the calendar's header: nearer its rule than the header's own margin,
-   and the day list keeps its distance. */
-.calendar-header + .call-reach-note {
-    margin: calc(var(--space-sm) - var(--space-md)) 0 var(--space-md);
+.call-reach-trigger {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: var(--space-sm);
+    cursor: pointer;
+}
+
+.call-reach-tip {
+    position: absolute;
+    z-index: 10;
+    left: 0;
+    top: calc(100% + 6px);
+    width: min(250px, 68vw);
+    max-height: min(220px, 35vh);
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: 10px 14px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-lg);
+}
+
+.call-reach-tip strong {
+    display: block;
+    color: var(--text-primary);
+    font-weight: 600;
+}
+
+.call-reach-tip > div + div {
+    border-top: 1px solid var(--border-color);
+    margin-top: 8px;
+    padding-top: 8px;
+}
+
+.calendar-header .call-reach-note {
+    flex: 1 0 100%;
+    width: 100%;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
+}
+
+.call-reach-note:has(.call-reach-trigger)::before {
+    content: none;
+}
+
+.call-reach-trigger::before,
+.call-reach-trigger::after {
+    content: '';
+    flex: none;
+    width: 16px;
+    height: 16px;
+    background: var(--severity-warning-badge);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+
+.call-reach-trigger::after {
+    width: 14px;
+    height: 14px;
+    background: var(--text-muted);
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 11v5M12 8h.01'/%3E%3C/svg%3E");
+}
+
+.call-reach-trigger:is(:hover, :focus-visible)::after {
+    background: var(--accent-primary);
+}
+
+@media (max-width: 600px) {
+    .step-call-notes { grid-column: 1 / -1; }
 }
 
 /* Policy Meta Section */

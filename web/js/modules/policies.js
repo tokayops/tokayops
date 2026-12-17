@@ -7,7 +7,7 @@ import { State } from '/js/core/state.js';
 import { Elements, showToast, escapeHtml } from '/js/core/utils.js';
 import { ViewManager } from '/js/core/viewManager.js';
 import { Permissions } from '/js/modules/permissions.js';
-import { applyCallWarnings, fillCallReach, policyCallPeople } from '/js/core/policy-warnings.js';
+import { applyCallWarnings, callWarnings, fillCallReach, policyCallPeople } from '/js/core/policy-warnings.js';
 
 // Current policy scope tab: 'team' | 'global'
 let currentPolicyScope = 'team';
@@ -15,6 +15,17 @@ let currentPolicyScope = 'team';
 // L1 membership of the team whose schedule a call step can target.
 // Not whoever is on duty: a step into the schedule rings this roster.
 let policyL1UserIds = [];
+let scheduleLoad = 0;
+
+function globalScope() {
+    return document.querySelector('input[name="policy-scope"]')?.value === 'global';
+}
+
+function resetSchedule() {
+    scheduleLoad++;
+    State.currentScheduleId = null;
+    policyL1UserIds = [];
+}
 
 /**
  * Load policies from API
@@ -198,9 +209,10 @@ export async function openPolicyEditor(policyId = null) {
         if (window.lucide) lucide.createIcons();
 
         // Load schedule for initial team if exists
-        const initialTeamId = policy?.team_id || (teams.length > 0 ? teams[0].id : null);
+        resetSchedule();
+        const initialTeamId = policy?.team_id;
         if (initialTeamId) {
-            await loadTeamSchedule(initialTeamId);
+            if (await loadTeamSchedule(initialTeamId) === 'stale') return;
         }
 
         // Initialize Sortable for steps
@@ -225,16 +237,18 @@ export async function openPolicyEditor(policyId = null) {
 async function loadTeamSchedule(teamId) {
     let scheduleId = null;
     let label = null;
-    policyL1UserIds = [];
+    const load = ++scheduleLoad;
 
     try {
         const config = await API.schedules.getConfig(teamId);
+        if (load !== scheduleLoad) return 'stale';
         scheduleId = config?.schedule_id || null;
         policyL1UserIds = (config?.config?.l1?.groups || []).flatMap(g => g.user_ids || []);
         if (config?.deleted_at) {
             label = 'Schedule inactive (deleted)';
         }
     } catch (e) {
+        if (load !== scheduleLoad) return 'stale';
         // Three outcomes, not two, and the third has to be visible.
         //
         // A 404 is an ANSWER: this team has no schedule. Anything else means
@@ -332,23 +346,18 @@ function reindexSteps() {
 /**
  * Handle team change in policy editor
  */
-async function handleTeamChange(e) {
-    const teamId = e.target.value;
+async function handleTeamChange() {
+    resetSchedule();
+    const teamId = !globalScope() && document.getElementById('policy-team-select')?.value;
+    redrawSchedules();
     if (teamId) {
-        // A failed read has already said so and emptied the placeholder.
-        // Redrawing the selectors on top of that would rebuild them from
-        // State.currentScheduleId, which is now null, and replace an honest
-        // "could not load" with "no schedule configured" - a claim about the
-        // team rather than about the request.
-        if (await loadTeamSchedule(teamId) === 'failed') {
-            refreshPolicyWarnings();
-            return;
-        }
-    } else {
-        State.currentScheduleId = null;
-        policyL1UserIds = [];
+        const status = await loadTeamSchedule(teamId);
+        if (status === 'stale') return;
+        refreshPolicyWarnings();
     }
+}
 
+function redrawSchedules() {
     // Update all existing schedule selectors
     document.querySelectorAll('.target-type-select').forEach(select => {
         if (select.value === 'schedule') {
@@ -396,6 +405,7 @@ function bindPolicyEditorEvents() {
             if (teamSelectorGroup) {
                 teamSelectorGroup.style.display = scope === 'team' ? '' : 'none';
             }
+            handleTeamChange();
         });
     });
 
@@ -496,13 +506,12 @@ function bindPolicyEditorEvents() {
                 const val = input.value;
                 const container = input.closest('.target-selector-container');
                 const hiddenInput = container.querySelector('input[type="hidden"]');
-                const listId = input.getAttribute('list');
-                const option = document.querySelector(`#${listId} option[value="${val}"]`);
+                const option = Array.from(input.list?.options || []).find(o => o.value === val);
 
                 if (option) {
                     hiddenInput.value = option.dataset.userId;
                     input.value = option.value;
-                } else if (!val) {
+                } else {
                     hiddenInput.value = '';
                 }
                 refreshPolicyWarnings();
@@ -518,17 +527,49 @@ function bindPolicyEditorEvents() {
 let policyReachTimer = 0;
 
 function refreshPolicyWarnings() {
-    const box = document.getElementById('policy-call-warnings');
-    const steps = collectStepsData();
-    if (box) applyCallWarnings(box, steps);
-    const reach = document.getElementById('policy-call-reach');
-    if (!reach) return;
-    // The warning is local. The count is a request, and a delay field
-    // fires one of these on every key.
     window.clearTimeout(policyReachTimer);
+    const steps = collectStepsData();
+    const global = globalScope();
+    const roster = global ? [] : policyL1UserIds;
+    // Global schedules resolve at dispatch. Compare them as one logical
+    // target without changing the fallback ID sent on save.
+    const warnings = callWarnings(steps.map(step => global && step.target_type === 'schedule'
+        ? { ...step, target_id: 'alert-team' } : step));
+    const checks = [];
+    document.querySelectorAll('.policy-step-row').forEach((row, index) => {
+        const step = steps[index];
+        const notes = row.querySelector('.step-call-notes');
+        const reach = notes.querySelector('.step-call-reach');
+        reach.replaceChildren();
+        reach.hidden = true;
+        const guidance = notes.querySelector('.policy-call-warnings');
+        applyCallWarnings(guidance, warnings.filter(w => w.step === index));
+        const ids = policyCallPeople([step], roster);
+        if (step.target_kind === 'call' && global && step.target_type === 'schedule') {
+            reach.hidden = false;
+            reach.textContent = 'Check each team’s calendar for L1 phone availability.';
+        } else if (ids.length) {
+            reach.hidden = false;
+            const note = document.createElement('div');
+            note.className = 'call-reach-note';
+            reach.append(note);
+            checks.push({ note, ids, direct: step.target_type === 'user' });
+        }
+        notes.hidden = guidance.hidden && reach.hidden;
+    });
+    if (!checks.length) return;
+    // One lookup per edit, even if several steps call the same people.
     policyReachTimer = window.setTimeout(() => {
-        fillCallReach(reach, policyCallPeople(collectStepsData(), policyL1UserIds),
-            (userIds) => API.calls.reachability(userIds));
+        const ids = policyCallPeople(steps, roster);
+        const names = new Map(State.users.map(user => [user.id, user.name]));
+        const result = API.calls.reachability(ids).then(({ people }) =>
+            new Map(people.map(person => [person.user_id, person])));
+        for (const check of checks) {
+            fillCallReach(check.note, check.ids, async requested => {
+                const people = await result;
+                return { people: requested.map(id => people.get(id)).filter(Boolean) };
+            }, names, check.direct);
+        }
     }, 200);
 }
 
@@ -538,6 +579,14 @@ function refreshPolicyWarnings() {
 function updateTargetSelector(container, targetType, currentValue = '') {
     container.innerHTML = '';
     const labelHtml = '<label>Target</label>';
+
+    if (targetType === 'schedule' && globalScope()) {
+        container.innerHTML = `${labelHtml}
+            <select class="form-select target-id-input" disabled>
+                <option value="">On-call for the alert’s team</option>
+            </select>`;
+        return;
+    }
 
     if (targetType === 'schedule') {
         const scheduleId = State.currentScheduleId;
@@ -623,10 +672,7 @@ export async function handleSavePolicy() {
     const description = document.getElementById('policy-description-input')?.value?.trim();
 
     // Get scope from hidden input (new tabs) or checked radio (edit mode)
-    const scopeInput = document.getElementById('policy-scope-input');
-    const scopeRadio = document.querySelector('input[name="policy-scope"]');
-    const scope = scopeInput?.value || scopeRadio?.value || 'team';
-    const isGlobalScope = scope === 'global';
+    const isGlobalScope = globalScope();
 
     // Get team ID (only relevant for team scope)
     const teamId = document.getElementById('policy-team-select')?.value || null;
@@ -652,7 +698,7 @@ export async function handleSavePolicy() {
     // Validate each step has target_id when required
     for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
-        if ((step.target_type === 'user' || step.target_type === 'channel' || step.target_type === 'schedule') && !step.target_id) {
+        if ((step.target_type === 'user' || step.target_type === 'channel' || (step.target_type === 'schedule' && !isGlobalScope)) && !step.target_id) {
             showToast(`Step ${i + 1}: Target is required`, 'error');
             return;
         }

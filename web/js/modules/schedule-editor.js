@@ -555,7 +555,7 @@ async function showPreviewStep(session, { teamId, config, preview, expectedVersi
         const ids = scheduleCallPeople(shown);
         const shifts = previewBody.querySelector('.preview-shifts');
         if (shifts && ids.length) {
-            shifts.append(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds)));
+            shifts.append(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds), names));
         }
         if (window.lucide) lucide.createIcons();
     };

@@ -93,35 +93,25 @@ function apart(windowSeconds) {
 export function warningLines(warnings, windowSeconds = CALL_SLOT_WINDOW_SECONDS) {
     const gap = apart(windowSeconds);
     return (warnings || []).map((warning) => {
-        const step = warning.step + 1;
         if (warning.kind === 'close') {
-            const earlier = warning.earlier + 1;
-            return `Step ${step} and step ${earlier} call the same target less than ${gap} apart. The later call will not go out.`;
+            return `This call is less than ${gap} after step ${warning.earlier + 1}. It will not go out.`;
         }
-        return `Step ${step} calls this target with no direct message to them first.`;
+        return 'No direct message before this call. Add a DM step first to give the recipient context.';
     });
 }
 
-/**
- * Write the warnings into element. Saving is not this function's decision:
- * it does not disable anything.
- *
- * @param {HTMLElement} element
- * @param {Array} steps
- * @param {number} [windowSeconds]
- */
-export function applyCallWarnings(element, steps, windowSeconds = CALL_SLOT_WINDOW_SECONDS) {
-    if (!element) return;
-    const lines = warningLines(callWarnings(steps, windowSeconds), windowSeconds);
+export function applyCallWarnings(element, warnings) {
+    const lines = warningLines(warnings);
     element.replaceChildren();
     if (lines.length === 0) {
         element.hidden = true;
         return;
     }
     element.hidden = false;
-    for (const line of lines) {
+    for (const [index, line] of lines.entries()) {
+        const warning = warnings[index];
         const row = document.createElement('div');
-        row.className = 'policy-call-warning';
+        row.className = warning.kind === 'close' ? 'call-reach-attention' : 'policy-call-warning';
         row.textContent = line;
         element.appendChild(row);
     }
@@ -189,89 +179,97 @@ export function policyCallPeople(steps, l1UserIds) {
     return ids;
 }
 
-/** "2 of 5 will not take a call." Empty when there is nobody to count. */
 export function reachSummary(total, unreachable) {
     if (!total) return '';
-    return `${unreachable} of ${total} will not take a call.`;
+    if (!unreachable) return total === 1 ? 'L1 responder can receive calls' : `All ${total} on L1 can receive calls`;
+    if (total === 1) return 'L1 responder can’t receive calls';
+    return `${unreachable} of ${total} on L1 can’t receive calls`;
 }
 
-/**
- * How many of the asked people will not take a call.
- * A short or long answer is not zero: it is not an answer.
- *
- * @param {Array} people
- * @param {number} expected
- * @returns {number|null}
- */
-export function unreachableCount(people, expected) {
-    if (!Array.isArray(people) || people.length !== expected) return null;
-    let n = 0;
+function reasonText(reason) {
+    switch (reason) {
+        case 'no_number': return 'No phone number added';
+        case 'unverified': return 'Phone number not verified';
+        case 'not_covered': return 'No provider covers this number';
+        default: return 'Cannot receive calls';
+    }
+}
+
+let tipId = 0;
+
+function addDetails(note, summary, people, names) {
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'call-reach-trigger';
+    trigger.textContent = summary;
+    const tip = document.createElement('div');
+    tip.className = 'call-reach-tip';
+    tip.id = `call-reach-tip-${++tipId}`;
+    tip.setAttribute('role', 'tooltip');
+    tip.hidden = true;
+    trigger.setAttribute('aria-describedby', tip.id);
     for (const person of people) {
-        if (person?.reason) n += 1;
+        const row = document.createElement('div');
+        const name = document.createElement('strong');
+        name.textContent = names.get(person.user_id) || 'Unknown responder';
+        row.append(name, document.createTextNode(reasonText(person.reason)));
+        tip.append(row);
     }
-    return n;
+    let closing;
+    const show = () => { clearTimeout(closing); tip.hidden = false; };
+    const hide = () => { clearTimeout(closing); tip.hidden = true; };
+    // A short grace period lets the pointer cross the gap into a long list.
+    for (const target of [trigger, tip]) {
+        target.addEventListener('mouseenter', show);
+        target.addEventListener('mouseleave', () => { closing = setTimeout(hide, 150); });
+    }
+    trigger.addEventListener('focus', show);
+    trigger.addEventListener('click', show);
+    trigger.addEventListener('blur', hide);
+    trigger.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !tip.hidden) {
+            e.stopPropagation();
+            hide();
+        }
+    });
+    note.replaceChildren(trigger, tip);
 }
 
-const reachTokens = new WeakMap();
-
-/**
- * Ask who among ids will not take a call, and write only the count.
- * A newer ask for the same element wins. The response is not copied onto
- * the page: a number that arrived anyway stays off the screen.
- *
- * @param {HTMLElement} element
- * @param {string[]} ids
- * @param {(ids: string[]) => Promise<{people?: Array}>} ask
- * @param {string} [alertClass] - marks a count to notice, or a failed check
- */
-export async function fillCallReach(element, ids, ask, alertClass = 'policy-builder-alert') {
-    if (!element) return;
-    const token = {};
-    reachTokens.set(element, token);
-    const still = () => reachTokens.get(element) === token && element.isConnected;
-
-    if (!ids?.length) {
-        element.textContent = '';
-        element.hidden = true;
-        element.classList.remove(alertClass);
-        return;
-    }
-
-    element.hidden = false;
-    element.classList.remove(alertClass);
-    element.textContent = 'Checking who will take a call…';
+// Each edit replaces the note. A late answer must never update a new target.
+export async function fillCallReach(note, ids, ask, names = new Map(), direct = false) {
+    note.hidden = !ids.length;
+    note.classList.remove('call-reach-attention');
+    note.textContent = ids.length ? 'Checking phone availability…' : '';
+    if (!ids.length) return;
     try {
-        const res = await ask(ids);
-        if (!still()) return;
-        const n = unreachableCount(res?.people, ids.length);
-        if (n === null) {
-            element.classList.add(alertClass);
-            element.textContent = 'Could not check who will take a call.';
+        const { people } = await ask(ids);
+        if (!note.isConnected) return;
+        if (!Array.isArray(people) || people.length !== ids.length ||
+            people.some((person, index) => person?.user_id !== ids[index])) {
+            throw new Error('Incomplete phone availability response');
+        }
+        const missed = people.filter(person => person.reason);
+        note.classList.toggle('call-reach-attention', missed.length > 0);
+        if (direct) {
+            const name = names.get(ids[0]) || 'This user';
+            note.textContent = missed.length
+                ? `${name} — ${reasonText(missed[0].reason)}`
+                : `${name} can receive calls`;
             return;
         }
-        element.classList.toggle(alertClass, n > 0);
-        element.textContent = reachSummary(ids.length, n);
+        const summary = reachSummary(ids.length, missed.length);
+        if (missed.length) addDetails(note, summary, missed, names);
+        else note.textContent = summary;
     } catch {
-        if (!still()) return;
-        element.classList.add(alertClass);
-        element.textContent = 'Could not check who will take a call.';
+        note.classList.add('call-reach-attention');
+        note.textContent = 'Could not check phone availability.';
     }
 }
 
-/**
- * The caption a schedule view writes the count into. A line of text, and
- * marked only when somebody will be missed or the check failed. The caller
- * places it; the count shows it.
- *
- * @param {string[]} ids
- * @param {(ids: string[]) => Promise<{people?: Array}>} ask
- * @returns {HTMLElement}
- */
-export function scheduleCallNote(ids, ask) {
+export function scheduleCallNote(ids, ask, names) {
     const note = document.createElement('div');
     note.className = 'call-reach-note';
-    note.hidden = true;
-    fillCallReach(note, ids, ask, 'call-reach-attention');
+    fillCallReach(note, ids, ask, names);
     return note;
 }
 
@@ -284,7 +282,6 @@ window.PolicyWarnings = {
     scheduleCallPeople,
     policyCallPeople,
     reachSummary,
-    unreachableCount,
     fillCallReach,
     scheduleCallNote,
 };
