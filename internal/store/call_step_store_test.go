@@ -41,7 +41,7 @@ func TestScheduleHasCallStep(t *testing.T) {
 
 	assertCalled := func(t *testing.T, want bool) {
 		t.Helper()
-		got, err := s.ScheduleHasCallStep(context.Background(), "sched-devops")
+		got, err := s.ScheduleHasCallStep(context.Background(), "devops", "sched-devops")
 		if err != nil {
 			t.Fatalf("ScheduleHasCallStep: %v", err)
 		}
@@ -62,6 +62,50 @@ func TestScheduleHasCallStep(t *testing.T) {
 				t.Fatalf("seed %s: %v", row.name, err)
 			}
 			assertCalled(t, row.want)
+		})
+	}
+}
+
+func TestScheduleHasCallStepThroughTeamRoutes(t *testing.T) {
+	s := setupTestDB(t)
+	seedTeam(t, s, "devops")
+	seedTeam(t, s, "billing")
+	for id, step := range map[string]*model.EscalationStep{
+		"empty": {Provider: "phone", TargetKind: "call", TargetType: "schedule"},
+		"stale": {Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: "old"},
+		"user":  {Provider: "phone", TargetKind: "call", TargetType: "user", TargetID: "alice"},
+		"dm":    {Provider: "slack", TargetKind: "dm", TargetType: "schedule"},
+	} {
+		step.ID = "step-" + id
+		if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
+			ID: id, Name: id, Steps: []*model.EscalationStep{step},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, scheduleID, defaultID string
+		routes                      map[string]string
+		want                        bool
+	}{
+		{"unrouted empty target before first save", "", "", nil, false},
+		{"default before first save", "", "empty", nil, true},
+		{"empty target", "current", "empty", nil, true},
+		{"stale target", "current", "user", map[string]string{"critical": "stale"}, true},
+		{"one severity still uses default", "current", "stale", map[string]string{"critical": "user", "info": "dm"}, true},
+		{"default fully overridden", "current", "empty", map[string]string{"critical": "user", "warning": "dm", "info": "dm"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.UpdateTeam(&model.Team{ID: "devops", Name: "devops", DefaultPolicyID: tc.defaultID, SeverityRoutes: tc.routes}); err != nil {
+				t.Fatal(err)
+			}
+			for _, teamID := range []string{"devops", "billing"} {
+				got, err := s.ScheduleHasCallStep(context.Background(), teamID, tc.scheduleID)
+				want := teamID == "devops" && tc.want
+				if err != nil || got != want {
+					t.Fatalf("team %s: got %v, %v; want %v", teamID, got, err, want)
+				}
+			}
 		})
 	}
 }

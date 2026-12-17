@@ -131,8 +131,8 @@ type StoreInterface interface {
 	DeleteEscalationPolicy(id string) error
 	GetPoliciesByTeamID(teamID string) ([]*model.EscalationPolicy, error)
 	GetEscalationPoliciesForUser(userID string) ([]*model.EscalationPolicy, error)
-	// ScheduleHasCallStep is whether a call step targets the schedule.
-	ScheduleHasCallStep(ctx context.Context, scheduleID string) (bool, error)
+	// ScheduleHasCallStep is whether a call step names the schedule or reaches it through team routing.
+	ScheduleHasCallStep(ctx context.Context, teamID, scheduleID string) (bool, error)
 
 	// Integrations (Phase 5)
 	CreateIntegration(i *model.Integration) error

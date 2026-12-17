@@ -287,11 +287,35 @@ func TestScheduleViewsSayWhetherAPolicyCallsTheSchedule(t *testing.T) {
 		return rec.Code, out.CalledByPolicy
 	}
 
-	// A team with no schedule is called by nobody, and the preview still
-	// answers: it is the view of a schedule that does not exist yet.
+	// An unassigned policy with an empty target must not match a new schedule.
+	team, err := s.GetTeamByID("devops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, target := range map[string]string{"empty": "", "stale": "old"} {
+		if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
+			ID: id, Name: id, Steps: []*model.EscalationStep{{
+				ID: "step-" + id, Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: target,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if code, called := preview(t, 0); code != http.StatusOK || called {
 		t.Fatalf("preview before the schedule exists: %d, called_by_policy %v; want 200 and false",
 			code, called)
+	}
+	setRoutes := func(defaultID string, routes map[string]string) {
+		t.Helper()
+		team.DefaultPolicyID, team.SeverityRoutes = defaultID, routes
+		if err := s.UpdateTeam(team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRoutes("empty", nil)
+	if code, called := preview(t, 0); code != http.StatusOK || !called {
+		t.Fatalf("preview of first save with default call: %d, called_by_policy %v; want 200 and true", code, called)
 	}
 	createSchedule(t, e, []string{"denis"}, []string{"alex"})
 	scheduleID := scheduleIDOf(t, env, "devops")
@@ -305,6 +329,10 @@ func TestScheduleViewsSayWhetherAPolicyCallsTheSchedule(t *testing.T) {
 			t.Errorf("preview: %d, called_by_policy %v; want 200 and %v", code, called, want)
 		}
 	}
+	assertViews(t, true)
+	setRoutes("", map[string]string{"warning": "stale"})
+	assertViews(t, true)
+	setRoutes("", nil)
 	assertViews(t, false)
 
 	for i, row := range []struct {

@@ -324,9 +324,8 @@ type SchedulePreviewResponse struct {
 	Entries       []ShiftDTO           `json:"entries"`
 	Warnings      []ScheduleWarningDTO `json:"warnings"`
 
-	// CalledByPolicy is whether a Phone Call step targets this schedule. The
-	// schedule views count who will not take a call only when it is true: for
-	// a schedule no policy calls, that count is about nothing.
+	// CalledByPolicy reports whether a Phone Call step names this schedule directly
+	// or targets the team schedule through a default or severity route.
 	CalledByPolicy bool `json:"called_by_policy"`
 }
 
@@ -356,7 +355,8 @@ type ScheduleRenderResponse struct {
 	Entries   []ShiftDTO           `json:"entries"`
 	Warnings  []ScheduleWarningDTO `json:"warnings"`
 
-	// CalledByPolicy is whether a Phone Call step targets this schedule.
+	// CalledByPolicy reports whether a Phone Call step names this schedule directly
+	// or targets the team schedule through a default or severity route.
 	CalledByPolicy bool `json:"called_by_policy"`
 }
 

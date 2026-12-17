@@ -61,7 +61,7 @@ func (a *API) RenderSchedule(c echo.Context) error {
 	if err != nil {
 		return a.mapScheduleError(c, err)
 	}
-	called, err := a.store.ScheduleHasCallStep(ctx, scheduleID)
+	called, err := a.store.ScheduleHasCallStep(ctx, c.Param("id"), scheduleID)
 	if err != nil {
 		return a.mapScheduleError(c, err)
 	}

@@ -4917,7 +4917,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "called_by_policy": {
-                    "description": "CalledByPolicy is whether a Phone Call step targets this schedule. The\nschedule views count who will not take a call only when it is true: for\na schedule no policy calls, that count is about nothing.",
+                    "description": "CalledByPolicy reports whether a Phone Call step names this schedule directly\nor targets the team schedule through a default or severity route.",
                     "type": "boolean"
                 },
                 "entries": {
@@ -4953,7 +4953,7 @@ const docTemplate = `{
             ],
             "properties": {
                 "called_by_policy": {
-                    "description": "CalledByPolicy is whether a Phone Call step targets this schedule.",
+                    "description": "CalledByPolicy reports whether a Phone Call step names this schedule directly\nor targets the team schedule through a default or severity route.",
                     "type": "boolean"
                 },
                 "deleted_at": {

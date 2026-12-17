@@ -18,10 +18,10 @@ Each release converts to the Apache License 2.0 two years after it ships, per
 
 ### Changed
 
-- **The schedule calendar and the review step before a save count who will
-  not take a call only where a policy calls the schedule**, and say it as a
-  caption instead of a warning box. The schedule render and the preview answer
-  `called_by_policy`.
+- **The calendar and schedule preview show how many people cannot take a
+  call** in a caption when a Phone Call step names the schedule directly or
+  reaches it through the team's default or severity routes. Both endpoints
+  report this as `called_by_policy`.
 
 ## [0.4.0] - 2026-12-11
 

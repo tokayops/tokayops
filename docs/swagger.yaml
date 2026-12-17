@@ -904,9 +904,8 @@ definitions:
         type: integer
       called_by_policy:
         description: |-
-          CalledByPolicy is whether a Phone Call step targets this schedule. The
-          schedule views count who will not take a call only when it is true: for
-          a schedule no policy calls, that count is about nothing.
+          CalledByPolicy reports whether a Phone Call step names this schedule directly
+          or targets the team schedule through a default or severity route.
         type: boolean
       entries:
         items:
@@ -928,7 +927,9 @@ definitions:
   api.ScheduleRenderResponse:
     properties:
       called_by_policy:
-        description: CalledByPolicy is whether a Phone Call step targets this schedule.
+        description: |-
+          CalledByPolicy reports whether a Phone Call step names this schedule directly
+          or targets the team schedule through a default or severity route.
         type: boolean
       deleted_at:
         type: string

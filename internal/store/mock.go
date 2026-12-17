@@ -1774,12 +1774,23 @@ func (m *MockStore) GetPoliciesByTeamID(teamID string) ([]*model.EscalationPolic
 	return result, nil
 }
 
-func (m *MockStore) ScheduleHasCallStep(ctx context.Context, scheduleID string) (bool, error) {
+func (m *MockStore) ScheduleHasCallStep(ctx context.Context, teamID, scheduleID string) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	routed := make(map[string]bool)
+	if team := m.teams[teamID]; team != nil {
+		for _, severity := range []string{"critical", "warning", "info"} {
+			id := team.SeverityRoutes[severity]
+			if id == "" {
+				id = team.DefaultPolicyID
+			}
+			routed[id] = true
+		}
+	}
 	for _, p := range m.escalationPolicies {
 		for _, step := range p.Steps {
-			if step.TargetKind == "call" && step.TargetType == "schedule" && step.TargetID == scheduleID {
+			if step.TargetKind == "call" && step.TargetType == "schedule" &&
+				(routed[p.ID] || (scheduleID != "" && step.TargetID == scheduleID)) {
 				return true, nil
 			}
 		}
