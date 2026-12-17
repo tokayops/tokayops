@@ -192,15 +192,20 @@ func (a *API) PostSchedulePreview(c echo.Context) error {
 	if err != nil {
 		return a.mapScheduleError(c, err)
 	}
+	called, err := a.store.ScheduleHasCallStep(c.Request().Context(), teamID, res.ScheduleID)
+	if err != nil {
+		return a.mapScheduleError(c, err)
+	}
 
 	return c.JSON(http.StatusOK, SchedulePreviewResponse{
-		EvaluatedAt:   res.EvaluatedAt,
-		BaseVersion:   res.BaseVersion,
-		OnCallBefore:  onCallDTO(res.OnCallBefore),
-		OnCallAfter:   onCallDTO(res.OnCallAfter),
-		OnCallChanged: res.OnCallChanged,
-		Entries:       shiftDTOs(res.Entries),
-		Warnings:      warningDTOs(res.Warnings),
+		EvaluatedAt:    res.EvaluatedAt,
+		BaseVersion:    res.BaseVersion,
+		OnCallBefore:   onCallDTO(res.OnCallBefore),
+		OnCallAfter:    onCallDTO(res.OnCallAfter),
+		OnCallChanged:  res.OnCallChanged,
+		Entries:        shiftDTOs(res.Entries),
+		Warnings:       warningDTOs(res.Warnings),
+		CalledByPolicy: called,
 	})
 }
 

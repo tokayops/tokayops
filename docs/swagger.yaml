@@ -902,6 +902,11 @@ definitions:
     properties:
       base_version:
         type: integer
+      called_by_policy:
+        description: |-
+          CalledByPolicy reports whether a team policy names this schedule in a call
+          step or a default or severity route calls the schedule.
+        type: boolean
       entries:
         items:
           $ref: '#/definitions/api.ShiftDTO'
@@ -921,6 +926,11 @@ definitions:
     type: object
   api.ScheduleRenderResponse:
     properties:
+      called_by_policy:
+        description: |-
+          CalledByPolicy reports whether a team policy names this schedule in a call
+          step or a default or severity route calls the schedule.
+        type: boolean
       deleted_at:
         type: string
       entries:

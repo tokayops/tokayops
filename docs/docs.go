@@ -4916,6 +4916,10 @@ const docTemplate = `{
                 "base_version": {
                     "type": "integer"
                 },
+                "called_by_policy": {
+                    "description": "CalledByPolicy reports whether a team policy names this schedule in a call\nstep or a default or severity route calls the schedule.",
+                    "type": "boolean"
+                },
                 "entries": {
                     "type": "array",
                     "items": {
@@ -4948,6 +4952,10 @@ const docTemplate = `{
                 "history_complete_from"
             ],
             "properties": {
+                "called_by_policy": {
+                    "description": "CalledByPolicy reports whether a team policy names this schedule in a call\nstep or a default or severity route calls the schedule.",
+                    "type": "boolean"
+                },
                 "deleted_at": {
                     "type": "string"
                 },

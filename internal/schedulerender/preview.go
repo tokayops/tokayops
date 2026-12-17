@@ -25,6 +25,9 @@ const PreviewRevisionID = "preview"
 
 // PreviewResult is what a save WOULD do, without doing it.
 type PreviewResult struct {
+	// ScheduleID is empty before the team's first save.
+	ScheduleID string
+
 	// EvaluatedAt is the instant the hypothetical revision would take effect.
 	EvaluatedAt time.Time
 
@@ -148,6 +151,7 @@ func (s *Service) preview(ctx context.Context, view scheduleconfig.ScheduleReadV
 	}
 
 	res := &PreviewResult{
+		ScheduleID:   base.scheduleID,
 		EvaluatedAt:  evaluatedAt,
 		BaseVersion:  base.root.ConfigVersion,
 		OnCallBefore: base.onCall,
