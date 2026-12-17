@@ -718,7 +718,7 @@ func (s *Store) buildSchema() error {
 		policy_id TEXT NOT NULL REFERENCES escalation_policies(id) ON DELETE CASCADE,
 		step_index INTEGER NOT NULL CHECK (step_index >= 0),
 		provider TEXT NOT NULL,
-		target_kind TEXT NOT NULL CHECK (target_kind IN ('dm', 'channel')),
+		target_kind TEXT NOT NULL,
 		target_type TEXT NOT NULL CHECK (target_type IN ('user', 'channel', 'schedule')),
 		target_id TEXT NOT NULL,
 		delay_seconds INTEGER DEFAULT 0 CHECK (delay_seconds >= 0),
@@ -767,9 +767,20 @@ func (s *Store) buildSchema() error {
 				END;
 			ALTER TABLE escalation_steps ALTER COLUMN provider SET NOT NULL;
 			ALTER TABLE escalation_steps ALTER COLUMN target_kind SET NOT NULL;
-			ALTER TABLE escalation_steps ADD CONSTRAINT escalation_steps_target_kind_check
-				CHECK (target_kind IN ('dm', 'channel'));
 			ALTER TABLE escalation_steps DROP COLUMN step_type;
+		END IF;
+
+		-- v0.4.0 admitted only dm and channel. The versioned check marks
+		-- the upgrade so later starts skip the table lock and validation.
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conrelid = 'escalation_steps'::regclass
+			  AND conname = 'escalation_steps_target_kind_check_v2'
+			  AND contype = 'c'
+		) THEN
+			ALTER TABLE escalation_steps DROP CONSTRAINT IF EXISTS escalation_steps_target_kind_check;
+			ALTER TABLE escalation_steps ADD CONSTRAINT escalation_steps_target_kind_check_v2
+				CHECK (target_kind IN ('dm', 'channel', 'call'));
 		END IF;
 	END $$;
 	`

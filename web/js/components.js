@@ -1521,7 +1521,7 @@ const Components = {
      * @param {Array} teams - Available teams (for schedule display)
      * @param {string} policyTeamId - Current policy's team ID
      */
-    policyStepRow: (step, index, users = [], teams = [], policyTeamId = '', scheduleId = '', providers = []) => {
+    policyStepRow: (step, index, users = [], teams = [], policyTeamId = '', scheduleId = '', providers = [], globalSchedule = false) => {
         // The type dropdown is built from provider capabilities. Each
         // <option> value is "<provider>:<target_kind>", and the human label
         // capitalizes both pieces. If the registry is empty (offline / bad
@@ -1557,7 +1557,7 @@ const Components = {
         const scheduleValue = isSchedule ? (step.target_id || scheduleId || '') : '';
 
         // Determine label
-        let scheduleLabel = 'Select team first';
+        let scheduleLabel = globalSchedule ? 'On-call for the alert’s team' : 'Select team first';
         if (policyTeamId) {
             const team = teams.find(t => t.id === policyTeamId);
             if (team) {
@@ -1608,7 +1608,7 @@ const Components = {
                         ${isChannel ?
                 `<input type="text" class="form-input target-id-input" placeholder="C01234567" value="${escapeHtml(step.target_id || '')}">` :
                 step.target_type === 'schedule' ?
-                    `<select class="form-select target-id-input"><option value="${escapeHtml(scheduleValue)}" data-schedule-placeholder="true">${escapeHtml(scheduleLabel)}</option></select>` :
+                    `<select class="form-select target-id-input" ${globalSchedule ? 'disabled' : ''}><option value="${escapeHtml(scheduleValue)}" data-schedule-placeholder="true">${escapeHtml(scheduleLabel)}</option></select>` :
                     Components.searchableUserSelect(users, step.target_id, `user-datalist-${index}`)
             }
                     </div>
@@ -1618,6 +1618,10 @@ const Components = {
                     <div class="step-field step-field-sm">
                         <label>Delay (s)</label>
                         <input type="number" class="form-input delay-input" value="${step.delay_seconds || 0}" min="0">
+                    </div>
+                    <div class="step-call-notes" hidden>
+                        <div class="step-call-reach" hidden></div>
+                        <div class="policy-call-warnings" hidden></div>
                     </div>
                     <div class="step-field step-field-message" ${step.target_kind === 'call' ? 'style="display:none"' : ''}>
                         <label>Message <span class="variables-hint" title="Text of the direct message. {{.Title}}, {{.Severity}}, {{.Team}} and {{.AlertsCount}} are filled in from the alert. A channel step posts the card, which is not changed.">ⓘ</span></label>
@@ -1712,11 +1716,9 @@ const Components = {
                         </button>
                     </div>
                     
-                    <div id="policy-call-warnings" class="policy-builder-alert policy-call-warnings" hidden></div>
                     <div id="policy-steps-list" class="policy-steps-list" style="display:flex;flex-direction:column;gap:16px;background:rgba(0,0,0,0.2);border-radius:8px;padding:16px;">
-                        ${steps.map((step, i) => Components.policyStepRow(step, i, users, teams, policy?.team_id || '', '', State.providers || [])).join('')}
+                        ${steps.map((step, i) => Components.policyStepRow(step, i, users, teams, policy?.team_id || '', '', State.providers || [], isGlobalPolicy)).join('')}
                     </div>
-                    <div id="policy-call-reach" class="call-reach-line" hidden></div>
                 </div>
 
                 <div class="form-group" style="margin-top:24px;">

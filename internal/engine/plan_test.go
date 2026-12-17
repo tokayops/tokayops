@@ -583,3 +583,55 @@ func TestACallStepIsPromisedAsACall(t *testing.T) {
 		t.Fatalf("the direct message beside it changed: %+v", message)
 	}
 }
+
+// Older editors could save the first team's schedule ID on a global step.
+// A team without a schedule must never page that other team's responders.
+func TestGlobalScheduleStepsUseOnlyTheAlertTeam(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		owner *string
+		team  schedulerender.TeamOnCall
+		want  string
+		reads int
+	}{
+		{"no team schedule", nil, schedulerender.TeamOnCall{}, "", 0},
+		{"own schedule", nil, teamSchedule("local", onDuty("g", "alice")), "alice", 0},
+		{"own schedule empty", nil, teamSchedule("local", schedulerender.OnCall{}), "", 0},
+		{"team policy retains explicit fallback", &routedTeam.ID, schedulerender.TeamOnCall{}, "bob", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := &model.EscalationPolicy{ID: "policy-1", TeamID: tc.owner, Steps: []*model.EscalationStep{
+				{StepIndex: 0, Provider: "slack", TargetKind: "dm", TargetType: "schedule", TargetID: "foreign"},
+				{StepIndex: 1, Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: "foreign"},
+				{StepIndex: 2, Provider: "phone", TargetKind: "call", TargetType: "user", TargetID: "direct"},
+			}}
+			projection := &countingProjection{byID: map[string]schedulerender.OnCall{"foreign": onDuty("other", "bob")}}
+			p := planFor(&failingStore{team: routedTeam, policy: policy, users: []*model.User{{ID: "alice"}, {ID: "bob"}}})
+			p.oncall = projection
+			batch, err := p.buildPlan(context.Background(), criticalGroup(), schedulerender.TeamOnCallRead(tc.team, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if projection.scheduleCalls != tc.reads {
+				t.Fatalf("read stored schedule %d times, want %d", projection.scheduleCalls, tc.reads)
+			}
+			got := promisedUsers(batch)
+			missed := escalationOf(t, batch).Unpromised
+			if tc.want == "" {
+				if len(got) != 1 || got[0] != "direct" || len(missed) != 2 {
+					t.Fatalf("want only direct recipient and two skipped steps, got %v, %v", got, missed)
+				}
+				for _, step := range missed {
+					if step.Reason != outbound.ReasonNobodyOnCall || strings.Contains(step.Step, "foreign") {
+						t.Fatalf("unexpected skipped step: %+v", step)
+					}
+				}
+			} else if len(got) != 3 || got[0] != tc.want || got[1] != tc.want || got[2] != "direct" || len(missed) != 0 {
+				t.Fatalf("want two steps for %s plus direct, got %v, %v", tc.want, got, missed)
+			}
+			if policy.Steps[0].TargetID != "foreign" {
+				t.Fatal("planning modified the stored policy")
+			}
+		})
+	}
+}

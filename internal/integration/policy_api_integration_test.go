@@ -17,7 +17,8 @@ import (
 )
 
 // setupPolicyAPITest builds the API with a REAL provider capability registry
-// (slack + telegram, both supporting dm + channel), mirroring cmd/tokayops/main.go.
+// (slack + telegram, both supporting dm + channel, and phone with call),
+// mirroring cmd/tokayops/main.go.
 // This exercises the full HTTP -> Store -> DB path for GET /api/v1/providers and
 // policy-step validation, which unit tests only cover with a mock registry.
 func setupPolicyAPITest(t *testing.T) *APIIntegrationEnv {
@@ -33,6 +34,11 @@ func setupPolicyAPITest(t *testing.T) *APIIntegrationEnv {
 		Name:                 "telegram",
 		IntegrationType:      model.IntegrationTypeTelegram,
 		SupportedTargetKinds: []string{"dm", "channel"},
+	})
+	reg.Register(providers.Capability{
+		Name:                 "phone",
+		IntegrationType:      model.IntegrationTypeTwilio,
+		SupportedTargetKinds: []string{"call"},
 	})
 
 	a := api.NewAPI(s, nil, nil, nil, "", api.NewProviderCapsAdapter(reg))
@@ -191,6 +197,45 @@ func TestPolicyAPI_CreateValid_TelegramSteps(t *testing.T) {
 	}
 	assertPolicyStep(t, got.Steps[0], "telegram", "dm", "user")
 	assertPolicyStep(t, got.Steps[1], "telegram", "channel", "channel")
+}
+
+// TestPolicyAPI_PhoneCallStep_RoundTrips saves a policy with a Phone Call step
+// through the whole path. The capability gate and the taxonomy already said
+// yes; the database then refused the row, because escalation_steps was built
+// for the two kinds of message it knew, and the create answered 500 quoting the
+// constraint. A mock store cannot refuse that way, so the real database is the
+// only place this can fail.
+func TestPolicyAPI_PhoneCallStep_RoundTrips(t *testing.T) {
+	env := setupPolicyAPITest(t)
+	admin := seedGlobalAdmin(t, env.S, "admin@polphone.test")
+
+	body := []byte(`{
+		"name": "Phone Policy",
+		"steps": [
+			{"provider":"phone","target_kind":"call","target_type":"user","target_id":"u1"},
+			{"provider":"phone","target_kind":"call","target_type":"schedule","target_id":"sched-1"}
+		]
+	}`)
+	created := createPolicyViaAPI(t, env, admin.ID, body)
+	got := getPolicyViaAPI(t, env, admin.ID, created.ID)
+	if len(got.Steps) != 2 {
+		t.Fatalf("expected 2 steps on GET, got %d", len(got.Steps))
+	}
+	assertPolicyStep(t, got.Steps[0], "phone", "call", "user")
+	assertPolicyStep(t, got.Steps[1], "phone", "call", "schedule")
+
+	// An edit writes every step again, so it writes the call again.
+	updateBody := []byte(`{"name": "Renamed", "steps": [` +
+		`{"provider":"phone","target_kind":"call","target_type":"schedule","target_id":"sched-1"}]}`)
+	rec := doAPI(t, env, admin.ID, http.MethodPut, "/api/v1/policies/"+created.ID, updateBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update policy: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := getPolicyViaAPI(t, env, admin.ID, created.ID); len(got.Steps) != 1 {
+		t.Fatalf("expected 1 step after update, got %d", len(got.Steps))
+	} else {
+		assertPolicyStep(t, got.Steps[0], "phone", "call", "schedule")
+	}
 }
 
 // TestPolicyAPI_UpdateValid_RoundTrips verifies PUT keeps the (provider,

@@ -260,6 +260,110 @@ func TestPreviewEndpointDoesNotWrite(t *testing.T) {
 	}
 }
 
+// The schedule views count who will not take a call only where a call can
+// reach them, so each of them says whether a Phone Call step targets the
+// schedule. A policy that messages the schedule, or calls a person, does not
+// make it so.
+func TestScheduleViewsSayWhetherAPolicyCallsTheSchedule(t *testing.T) {
+	_, s, e, env := setupScheduleAPI(t)
+	defer s.Close()
+
+	render := func(t *testing.T) (int, bool) {
+		t.Helper()
+		from := time.Now().UTC()
+		rec := doJSON(t, e, http.MethodGet,
+			fmt.Sprintf("/api/v1/teams/devops/schedule/render?from=%s&until=%s",
+				from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)), nil, "denis")
+		var out ScheduleRenderResponse
+		decodeJSON(t, rec, &out)
+		return rec.Code, out.CalledByPolicy
+	}
+	preview := func(t *testing.T, version int64) (int, bool) {
+		t.Helper()
+		rec := doJSON(t, e, http.MethodPost, "/api/v1/teams/devops/schedule/preview",
+			configRequest(version, []string{"denis"}, []string{"alex"}), "denis")
+		var out SchedulePreviewResponse
+		decodeJSON(t, rec, &out)
+		return rec.Code, out.CalledByPolicy
+	}
+
+	// An unassigned policy with an empty target must not match a new schedule.
+	team, err := s.GetTeamByID("devops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, target := range map[string]string{"empty": "", "stale": "old"} {
+		if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
+			ID: id, Name: id, Steps: []*model.EscalationStep{{
+				ID: "step-" + id, Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: target,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if code, called := preview(t, 0); code != http.StatusOK || called {
+		t.Fatalf("preview before the schedule exists: %d, called_by_policy %v; want 200 and false",
+			code, called)
+	}
+	setRoutes := func(defaultID string, routes map[string]string) {
+		t.Helper()
+		team.DefaultPolicyID, team.SeverityRoutes = defaultID, routes
+		if err := s.UpdateTeam(team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRoutes("empty", nil)
+	if code, called := preview(t, 0); code != http.StatusOK || !called {
+		t.Fatalf("preview of first save with default call: %d, called_by_policy %v; want 200 and true", code, called)
+	}
+	createSchedule(t, e, []string{"denis"}, []string{"alex"})
+	scheduleID := scheduleIDOf(t, env, "devops")
+
+	assertViews := func(t *testing.T, want bool) {
+		t.Helper()
+		if code, called := render(t); code != http.StatusOK || called != want {
+			t.Errorf("render: %d, called_by_policy %v; want 200 and %v", code, called, want)
+		}
+		if code, called := preview(t, 1); code != http.StatusOK || called != want {
+			t.Errorf("preview: %d, called_by_policy %v; want 200 and %v", code, called, want)
+		}
+	}
+	assertViews(t, true)
+	setRoutes("", map[string]string{"warning": "stale"})
+	assertViews(t, true)
+	setRoutes("", nil)
+	assertViews(t, false)
+
+	teamID := "devops"
+	for i, row := range []struct {
+		name  string
+		owner *string
+		step  model.EscalationStep
+		want  bool
+	}{
+		{"a message to the schedule", &teamID, model.EscalationStep{
+			Provider: "slack", TargetKind: "dm", TargetType: "schedule", TargetID: scheduleID}, false},
+		{"a call to a person", &teamID, model.EscalationStep{
+			Provider: "phone", TargetKind: "call", TargetType: "user", TargetID: "denis"}, false},
+		{"a global step with a legacy schedule ID", nil, model.EscalationStep{
+			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: scheduleID}, false},
+		{"a call to the schedule", &teamID, model.EscalationStep{
+			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: scheduleID}, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			step := row.step
+			if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
+				ID: fmt.Sprintf("policy-%d", i), Name: row.name, TeamID: row.owner,
+				Steps: []*model.EscalationStep{&step},
+			}); err != nil {
+				t.Fatalf("seed the policy: %v", err)
+			}
+			assertViews(t, row.want)
+		})
+	}
+}
+
 func TestGetConfigStates(t *testing.T) {
 	t.Run("Absent404", func(t *testing.T) {
 		_, s, e, _ := setupScheduleAPI(t)

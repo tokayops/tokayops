@@ -18,7 +18,7 @@ import { beginModalSession, modalShell } from '/js/core/modal-session.js';
 import { initTimezonePicker } from '/js/core/timezone-picker.js';
 import { resolveNames } from '/js/core/users-directory.js';
 import { monthlyScheduleCalendar } from '/js/modules/schedule-components.js';
-import { fillCallReach, l1PeopleDrawn } from '/js/core/policy-warnings.js';
+import { scheduleCallPeople, scheduleCallNote } from '/js/core/policy-warnings.js';
 import { overrideHasEnded } from '/js/modules/schedule-shared.js';
 
 // An explicit choice of zone, remembered across opens. Without one, the
@@ -156,7 +156,7 @@ async function renderCalendar(session, view) {
         if (session.closed) return;
 
         modalContent.innerHTML = monthlyScheduleCalendar(render, now, view.timezone, names);
-        showCallReach(modalContent, l1PeopleDrawn(render.entries));
+        showCallReach(modalContent, scheduleCallPeople(render), names);
 
         initTimezonePicker('calendar-timezone-select', {
             selected: view.timezone,
@@ -182,13 +182,12 @@ async function renderCalendar(session, view) {
 }
 
 // People drawn on L1 in the open range, not whoever is on duty this minute.
-function showCallReach(root, ids) {
-    const host = root.querySelector('.monthly-calendar');
-    if (!host || !ids.length) return;
-    const line = document.createElement('div');
-    line.className = 'call-reach-line';
-    host.prepend(line);
-    fillCallReach(line, ids, (userIds) => API.calls.reachability(userIds));
+// A caption in the calendar's header, and none where no policy calls the
+// schedule.
+function showCallReach(root, ids, names) {
+    const header = root.querySelector('.calendar-header');
+    if (!header || !ids.length) return;
+    header.append(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds), names));
 }
 
 // ========================================

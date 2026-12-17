@@ -9,6 +9,31 @@ Each release converts to the Apache License 2.0 two years after it ships, per
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+Converts to Apache-2.0 on 2028-12-17.
+
+### Fixed
+
+- **A policy with a Phone Call step can be saved.** The database refused the
+  step, so creating or editing such a policy returned HTTP 500. The first
+  startup upgrades the database constraint automatically.
+- **Global policies use only the alert team's schedule.** If the team has no
+  schedule, calls and direct messages to the schedule are skipped. Older
+  policies could instead page another team's responders through a saved
+  schedule ID. Direct user targets and team-scoped policies are unchanged.
+
+### Changed
+
+- **The calendar and schedule preview show how many people cannot take a
+  call** in a caption when a team policy names the schedule in a call step or
+  a default or severity route calls the schedule. Both endpoints
+  report this as `called_by_policy`. The caption can show who is
+  unavailable and why.
+- **The policy editor shows call availability beside each Phone Call step.**
+  For a global policy, a schedule step explains that it uses the alert
+  team's schedule.
+
 ## [0.4.0] - 2026-12-11
 
 Converts to Apache-2.0 on 2028-12-11.
@@ -737,7 +762,8 @@ what the first supported version contains rather than what changed in it.
   move under you on the next release, or pin the image digest listed with this
   release for a reference that cannot move at all.
 
-[Unreleased]: https://github.com/tokayops/tokayops/compare/v0.4.0...develop
+[Unreleased]: https://github.com/tokayops/tokayops/compare/v0.4.1...develop
+[0.4.1]: https://github.com/tokayops/tokayops/releases/tag/v0.4.1
 [0.4.0]: https://github.com/tokayops/tokayops/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tokayops/tokayops/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tokayops/tokayops/releases/tag/v0.2.0
