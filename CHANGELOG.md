@@ -9,6 +9,13 @@ Each release converts to the Apache License 2.0 two years after it ships, per
 
 ## [Unreleased]
 
+### Fixed
+
+- **A policy with a Phone Call step can be saved.** The database refused the
+  step, so creating or editing such a policy answered 500. Every start now
+  sets the check on `escalation_steps.target_kind` to admit `call`. There is
+  no manual SQL.
+
 ## [0.4.0] - 2026-12-11
 
 Converts to Apache-2.0 on 2028-12-11.

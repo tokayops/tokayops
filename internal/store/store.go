@@ -718,7 +718,7 @@ func (s *Store) buildSchema() error {
 		policy_id TEXT NOT NULL REFERENCES escalation_policies(id) ON DELETE CASCADE,
 		step_index INTEGER NOT NULL CHECK (step_index >= 0),
 		provider TEXT NOT NULL,
-		target_kind TEXT NOT NULL CHECK (target_kind IN ('dm', 'channel')),
+		target_kind TEXT NOT NULL,
 		target_type TEXT NOT NULL CHECK (target_type IN ('user', 'channel', 'schedule')),
 		target_id TEXT NOT NULL,
 		delay_seconds INTEGER DEFAULT 0 CHECK (delay_seconds >= 0),
@@ -772,6 +772,15 @@ func (s *Store) buildSchema() error {
 			ALTER TABLE escalation_steps DROP COLUMN step_type;
 		END IF;
 	END $$;
+
+	-- The kinds an escalation step can be. Set on every start, after the block
+	-- above: a database made before calls carries a check that admits dm and
+	-- channel only, CREATE TABLE IF NOT EXISTS leaves it there, and that block
+	-- adds it back for an older one. Under that check, saving a Phone Call step
+	-- answered 500.
+	ALTER TABLE escalation_steps DROP CONSTRAINT IF EXISTS escalation_steps_target_kind_check;
+	ALTER TABLE escalation_steps ADD CONSTRAINT escalation_steps_target_kind_check
+		CHECK (target_kind IN ('dm', 'channel', 'call'));
 	`
 	if _, err := s.db.Exec(policyQuery); err != nil {
 		return err
