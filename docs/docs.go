@@ -4917,7 +4917,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "called_by_policy": {
-                    "description": "CalledByPolicy reports whether a Phone Call step names this schedule directly\nor targets the team schedule through a default or severity route.",
+                    "description": "CalledByPolicy reports whether a team policy names this schedule in a call\nstep or a default or severity route calls the schedule.",
                     "type": "boolean"
                 },
                 "entries": {
@@ -4953,7 +4953,7 @@ const docTemplate = `{
             ],
             "properties": {
                 "called_by_policy": {
-                    "description": "CalledByPolicy reports whether a Phone Call step names this schedule directly\nor targets the team schedule through a default or severity route.",
+                    "description": "CalledByPolicy reports whether a team policy names this schedule in a call\nstep or a default or severity route calls the schedule.",
                     "type": "boolean"
                 },
                 "deleted_at": {

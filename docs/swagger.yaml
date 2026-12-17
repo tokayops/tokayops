@@ -904,8 +904,8 @@ definitions:
         type: integer
       called_by_policy:
         description: |-
-          CalledByPolicy reports whether a Phone Call step names this schedule directly
-          or targets the team schedule through a default or severity route.
+          CalledByPolicy reports whether a team policy names this schedule in a call
+          step or a default or severity route calls the schedule.
         type: boolean
       entries:
         items:
@@ -928,8 +928,8 @@ definitions:
     properties:
       called_by_policy:
         description: |-
-          CalledByPolicy reports whether a Phone Call step names this schedule directly
-          or targets the team schedule through a default or severity route.
+          CalledByPolicy reports whether a team policy names this schedule in a call
+          step or a default or severity route calls the schedule.
         type: boolean
       deleted_at:
         type: string

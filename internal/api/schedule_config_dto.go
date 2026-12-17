@@ -324,8 +324,8 @@ type SchedulePreviewResponse struct {
 	Entries       []ShiftDTO           `json:"entries"`
 	Warnings      []ScheduleWarningDTO `json:"warnings"`
 
-	// CalledByPolicy reports whether a Phone Call step names this schedule directly
-	// or targets the team schedule through a default or severity route.
+	// CalledByPolicy reports whether a team policy names this schedule in a call
+	// step or a default or severity route calls the schedule.
 	CalledByPolicy bool `json:"called_by_policy"`
 }
 
@@ -355,8 +355,8 @@ type ScheduleRenderResponse struct {
 	Entries   []ShiftDTO           `json:"entries"`
 	Warnings  []ScheduleWarningDTO `json:"warnings"`
 
-	// CalledByPolicy reports whether a Phone Call step names this schedule directly
-	// or targets the team schedule through a default or severity route.
+	// CalledByPolicy reports whether a team policy names this schedule in a call
+	// step or a default or severity route calls the schedule.
 	CalledByPolicy bool `json:"called_by_policy"`
 }
 

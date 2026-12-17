@@ -39,8 +39,23 @@ func TestAStartUpgradesTheDatabaseOfV040(t *testing.T) {
 		t.Fatalf("a Phone Call step after the start: %v", err)
 	}
 
+	checkOID := func() int64 {
+		t.Helper()
+		var oid int64
+		if err := s.db.QueryRow(`SELECT oid FROM pg_constraint
+			WHERE conrelid = 'escalation_steps'::regclass
+			  AND conname = 'escalation_steps_target_kind_check_v2'
+			  AND contype = 'c' AND convalidated`).Scan(&oid); err != nil {
+			t.Fatalf("read the upgraded check: %v", err)
+		}
+		return oid
+	}
+	before := checkOID()
 	if err := s.InitDB(); err != nil {
 		t.Fatalf("the second start: %v", err)
+	}
+	if after := checkOID(); after != before {
+		t.Fatalf("second start replaced the check: OID %d became %d", before, after)
 	}
 	stored, err := s.GetEscalationPolicyByID("policy-call")
 	if err != nil || len(stored.Steps) != 1 || stored.Steps[0].TargetKind != "call" {

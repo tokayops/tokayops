@@ -418,6 +418,13 @@ func (p *planner) commitments(ctx context.Context, people *roster,
 		if step == nil {
 			continue
 		}
+		// Global schedule steps follow the alert's team exclusively. Ignore
+		// legacy IDs both for delivery and when describing skipped steps.
+		if policy.TeamID == nil && step.TargetType == "schedule" && step.TargetID != "" {
+			local := *step
+			local.TargetID = ""
+			step = &local
+		}
 		offset += time.Duration(step.DelaySeconds) * time.Second
 
 		// The slot is the step's OWN index, not its position in the slice. The
@@ -746,6 +753,9 @@ func describeStep(step *model.EscalationStep) string {
 
 func describeTarget(step *model.EscalationStep) string {
 	if step.TargetType == "schedule" {
+		if step.TargetID == "" {
+			return "team schedule"
+		}
 		return "schedule " + step.TargetID
 	}
 	if step.TargetID == "" {

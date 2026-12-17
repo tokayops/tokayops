@@ -1790,7 +1790,7 @@ func (m *MockStore) ScheduleHasCallStep(ctx context.Context, teamID, scheduleID 
 	for _, p := range m.escalationPolicies {
 		for _, step := range p.Steps {
 			if step.TargetKind == "call" && step.TargetType == "schedule" &&
-				(routed[p.ID] || (scheduleID != "" && step.TargetID == scheduleID)) {
+				(routed[p.ID] || (p.TeamID != nil && scheduleID != "" && step.TargetID == scheduleID)) {
 				return true, nil
 			}
 		}

@@ -8,10 +8,8 @@ import (
 	"github.com/tokayops/tokayops/internal/model"
 )
 
-// The steps accumulate, and the answer is asked after each one: the three that
-// must leave it false are each a way to answer the question wrongly - a step to
-// this schedule that is not a call, and a call that does not go to this
-// schedule.
+// Add the matching team policy last so each earlier step independently
+// checks a reason to leave the caption hidden.
 func TestScheduleHasCallStep(t *testing.T) {
 	s := setupTestDB(t)
 	seedTeam(t, s, "devops", "alice")
@@ -24,18 +22,22 @@ func TestScheduleHasCallStep(t *testing.T) {
 		}
 	}
 
+	teamID := "devops"
 	steps := []struct {
-		name string
-		step model.EscalationStep
-		want bool
+		name  string
+		owner *string
+		step  model.EscalationStep
+		want  bool
 	}{
-		{"a message to the schedule", model.EscalationStep{
+		{"a message to the schedule", &teamID, model.EscalationStep{
 			Provider: "slack", TargetKind: "dm", TargetType: "schedule", TargetID: "sched-devops"}, false},
-		{"a call to a person", model.EscalationStep{
+		{"a call to a person", &teamID, model.EscalationStep{
 			Provider: "phone", TargetKind: "call", TargetType: "user", TargetID: "alice"}, false},
-		{"a call to another schedule", model.EscalationStep{
+		{"a call to another schedule", &teamID, model.EscalationStep{
 			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: "sched-billing"}, false},
-		{"a call to this schedule", model.EscalationStep{
+		{"a global step with a legacy schedule ID", nil, model.EscalationStep{
+			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: "sched-devops"}, false},
+		{"a call to this schedule", &teamID, model.EscalationStep{
 			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: "sched-devops"}, true},
 	}
 
@@ -56,7 +58,7 @@ func TestScheduleHasCallStep(t *testing.T) {
 			step := row.step
 			step.ID = fmt.Sprintf("step-%d", i)
 			if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
-				ID: fmt.Sprintf("policy-%d", i), Name: row.name,
+				ID: fmt.Sprintf("policy-%d", i), Name: row.name, TeamID: row.owner,
 				Steps: []*model.EscalationStep{&step},
 			}); err != nil {
 				t.Fatalf("seed %s: %v", row.name, err)

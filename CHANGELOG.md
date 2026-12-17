@@ -12,15 +12,18 @@ Each release converts to the Apache License 2.0 two years after it ships, per
 ### Fixed
 
 - **A policy with a Phone Call step can be saved.** The database refused the
-  step, so creating or editing such a policy answered 500. Every start now
-  sets the check on `escalation_steps.target_kind` to admit `call`. There is
-  no manual SQL.
+  step, so creating or editing such a policy returned HTTP 500. The first
+  startup upgrades the database constraint automatically.
+- **Global policies use only the alert team's schedule.** If the team has no
+  schedule, calls and direct messages to the schedule are skipped. Older
+  policies could instead page another team's responders through a saved
+  schedule ID. Direct user targets and team-scoped policies are unchanged.
 
 ### Changed
 
 - **The calendar and schedule preview show how many people cannot take a
-  call** in a caption when a Phone Call step names the schedule directly or
-  reaches it through the team's default or severity routes. Both endpoints
+  call** in a caption when a team policy names the schedule in a call step or
+  a default or severity route calls the schedule. Both endpoints
   report this as `called_by_policy`.
 
 ## [0.4.0] - 2026-12-11

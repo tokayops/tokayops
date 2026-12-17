@@ -335,22 +335,26 @@ func TestScheduleViewsSayWhetherAPolicyCallsTheSchedule(t *testing.T) {
 	setRoutes("", nil)
 	assertViews(t, false)
 
+	teamID := "devops"
 	for i, row := range []struct {
-		name string
-		step model.EscalationStep
-		want bool
+		name  string
+		owner *string
+		step  model.EscalationStep
+		want  bool
 	}{
-		{"a message to the schedule", model.EscalationStep{
+		{"a message to the schedule", &teamID, model.EscalationStep{
 			Provider: "slack", TargetKind: "dm", TargetType: "schedule", TargetID: scheduleID}, false},
-		{"a call to a person", model.EscalationStep{
+		{"a call to a person", &teamID, model.EscalationStep{
 			Provider: "phone", TargetKind: "call", TargetType: "user", TargetID: "denis"}, false},
-		{"a call to the schedule", model.EscalationStep{
+		{"a global step with a legacy schedule ID", nil, model.EscalationStep{
+			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: scheduleID}, false},
+		{"a call to the schedule", &teamID, model.EscalationStep{
 			Provider: "phone", TargetKind: "call", TargetType: "schedule", TargetID: scheduleID}, true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			step := row.step
 			if err := s.CreateEscalationPolicy(&model.EscalationPolicy{
-				ID: fmt.Sprintf("policy-%d", i), Name: row.name,
+				ID: fmt.Sprintf("policy-%d", i), Name: row.name, TeamID: row.owner,
 				Steps: []*model.EscalationStep{&step},
 			}); err != nil {
 				t.Fatalf("seed the policy: %v", err)
