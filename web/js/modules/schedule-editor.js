@@ -22,7 +22,7 @@ import { initTimezonePicker } from '/js/core/timezone-picker.js';
 import { resolveNames, assignableMembers, invalidateNames } from '/js/core/users-directory.js';
 import { onScheduleError } from '/js/modules/schedule-errors.js';
 import { scheduleConfigModal, schedulePreview, scheduleHandoffChoice } from '/js/modules/schedule-components.js';
-import { fillCallReach, l1PeopleDrawn } from '/js/core/policy-warnings.js';
+import { scheduleCallPeople, scheduleCallNote } from '/js/core/policy-warnings.js';
 
 /**
  * Open the editor for a team.
@@ -550,11 +550,13 @@ async function showPreviewStep(session, { teamId, config, preview, expectedVersi
     };
     const renderBody = (shown) => {
         previewBody.innerHTML = schedulePreview(shown, names, config.timezone);
-        const line = document.createElement('div');
-        line.className = 'call-reach-line';
-        previewBody.prepend(line);
-        fillCallReach(line, l1PeopleDrawn(shown.entries),
-            (userIds) => API.calls.reachability(userIds));
+        // A caption under the handoffs it is about, and none where no policy
+        // calls the schedule.
+        const ids = scheduleCallPeople(shown);
+        const shifts = previewBody.querySelector('.preview-shifts');
+        if (shifts && ids.length) {
+            shifts.append(scheduleCallNote(ids, (userIds) => API.calls.reachability(userIds)));
+        }
         if (window.lucide) lucide.createIcons();
     };
     renderChoice();

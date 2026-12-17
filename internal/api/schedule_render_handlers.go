@@ -61,6 +61,10 @@ func (a *API) RenderSchedule(c echo.Context) error {
 	if err != nil {
 		return a.mapScheduleError(c, err)
 	}
+	called, err := a.store.ScheduleHasCallStep(ctx, scheduleID)
+	if err != nil {
+		return a.mapScheduleError(c, err)
+	}
 
 	return c.JSON(http.StatusOK, ScheduleRenderResponse{
 		From:                res.From,
@@ -71,7 +75,8 @@ func (a *API) RenderSchedule(c echo.Context) error {
 		// Merged into natural shifts: the raw assignments are one grid slot
 		// each, and a calendar that showed them unmerged would draw a boundary
 		// at every handoff of an unchanged rotation.
-		Entries:  shiftDTOs(schedulerender.MergeAdjacent(res.Assignments)),
-		Warnings: warningDTOs(res.Warnings),
+		Entries:        shiftDTOs(schedulerender.MergeAdjacent(res.Assignments)),
+		Warnings:       warningDTOs(res.Warnings),
+		CalledByPolicy: called,
 	})
 }

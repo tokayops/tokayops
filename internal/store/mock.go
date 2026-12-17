@@ -1774,6 +1774,19 @@ func (m *MockStore) GetPoliciesByTeamID(teamID string) ([]*model.EscalationPolic
 	return result, nil
 }
 
+func (m *MockStore) ScheduleHasCallStep(ctx context.Context, scheduleID string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, p := range m.escalationPolicies {
+		for _, step := range p.Steps {
+			if step.TargetKind == "call" && step.TargetType == "schedule" && step.TargetID == scheduleID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (m *MockStore) GetEscalationPoliciesForUser(userID string) ([]*model.EscalationPolicy, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

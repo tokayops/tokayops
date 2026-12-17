@@ -4916,6 +4916,10 @@ const docTemplate = `{
                 "base_version": {
                     "type": "integer"
                 },
+                "called_by_policy": {
+                    "description": "CalledByPolicy is whether a Phone Call step targets this schedule. The\nschedule views count who will not take a call only when it is true: for\na schedule no policy calls, that count is about nothing.",
+                    "type": "boolean"
+                },
                 "entries": {
                     "type": "array",
                     "items": {
@@ -4948,6 +4952,10 @@ const docTemplate = `{
                 "history_complete_from"
             ],
             "properties": {
+                "called_by_policy": {
+                    "description": "CalledByPolicy is whether a Phone Call step targets this schedule.",
+                    "type": "boolean"
+                },
                 "deleted_at": {
                     "type": "string"
                 },

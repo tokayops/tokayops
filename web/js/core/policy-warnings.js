@@ -18,6 +18,10 @@
  * a call into a schedule rings L1. On a policy it is the people a call step
  * names, plus the team's L1 membership when a call step targets the schedule.
  * The browser asks the server about those ids. It never sees a number.
+ *
+ * A schedule is asked about only where a Phone Call step targets it. The
+ * render and the preview say so (called_by_policy): for a schedule no policy
+ * calls, who would take a call is a question about nothing.
  */
 
 /** Same length as outbound.PhoneSlotWindow. */
@@ -145,6 +149,18 @@ export function l1PeopleDrawn(entries) {
 }
 
 /**
+ * L1 people a schedule view asks about, and none where no policy calls the
+ * schedule.
+ *
+ * @param {Object} render - a schedule render or a preview response
+ * @returns {string[]}
+ */
+export function scheduleCallPeople(render) {
+    if (!render?.called_by_policy) return [];
+    return l1PeopleDrawn(render?.entries);
+}
+
+/**
  * People a policy's call steps can ring.
  * A schedule step contributes the team's L1 membership, not whoever is on
  * duty now. A call step that names a person contributes that person.
@@ -206,8 +222,9 @@ const reachTokens = new WeakMap();
  * @param {HTMLElement} element
  * @param {string[]} ids
  * @param {(ids: string[]) => Promise<{people?: Array}>} ask
+ * @param {string} [alertClass] - marks a count to notice, or a failed check
  */
-export async function fillCallReach(element, ids, ask) {
+export async function fillCallReach(element, ids, ask, alertClass = 'policy-builder-alert') {
     if (!element) return;
     const token = {};
     reachTokens.set(element, token);
@@ -216,29 +233,46 @@ export async function fillCallReach(element, ids, ask) {
     if (!ids?.length) {
         element.textContent = '';
         element.hidden = true;
-        element.classList.remove('policy-builder-alert');
+        element.classList.remove(alertClass);
         return;
     }
 
     element.hidden = false;
-    element.classList.remove('policy-builder-alert');
+    element.classList.remove(alertClass);
     element.textContent = 'Checking who will take a call…';
     try {
         const res = await ask(ids);
         if (!still()) return;
         const n = unreachableCount(res?.people, ids.length);
         if (n === null) {
-            element.classList.add('policy-builder-alert');
+            element.classList.add(alertClass);
             element.textContent = 'Could not check who will take a call.';
             return;
         }
-        element.classList.toggle('policy-builder-alert', n > 0);
+        element.classList.toggle(alertClass, n > 0);
         element.textContent = reachSummary(ids.length, n);
     } catch {
         if (!still()) return;
-        element.classList.add('policy-builder-alert');
+        element.classList.add(alertClass);
         element.textContent = 'Could not check who will take a call.';
     }
+}
+
+/**
+ * The caption a schedule view writes the count into. A line of text, and
+ * marked only when somebody will be missed or the check failed. The caller
+ * places it; the count shows it.
+ *
+ * @param {string[]} ids
+ * @param {(ids: string[]) => Promise<{people?: Array}>} ask
+ * @returns {HTMLElement}
+ */
+export function scheduleCallNote(ids, ask) {
+    const note = document.createElement('div');
+    note.className = 'call-reach-note';
+    note.hidden = true;
+    fillCallReach(note, ids, ask, 'call-reach-attention');
+    return note;
 }
 
 window.PolicyWarnings = {
@@ -247,8 +281,10 @@ window.PolicyWarnings = {
     warningLines,
     applyCallWarnings,
     l1PeopleDrawn,
+    scheduleCallPeople,
     policyCallPeople,
     reachSummary,
     unreachableCount,
     fillCallReach,
+    scheduleCallNote,
 };

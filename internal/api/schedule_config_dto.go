@@ -323,6 +323,11 @@ type SchedulePreviewResponse struct {
 	OnCallChanged bool                 `json:"on_call_changed"`
 	Entries       []ShiftDTO           `json:"entries"`
 	Warnings      []ScheduleWarningDTO `json:"warnings"`
+
+	// CalledByPolicy is whether a Phone Call step targets this schedule. The
+	// schedule views count who will not take a call only when it is true: for
+	// a schedule no policy calls, that count is about nothing.
+	CalledByPolicy bool `json:"called_by_policy"`
 }
 
 // ScheduleRenderResponse is the rendered calendar range.
@@ -350,6 +355,9 @@ type ScheduleRenderResponse struct {
 	DeletedAt *time.Time           `json:"deleted_at,omitempty"`
 	Entries   []ShiftDTO           `json:"entries"`
 	Warnings  []ScheduleWarningDTO `json:"warnings"`
+
+	// CalledByPolicy is whether a Phone Call step targets this schedule.
+	CalledByPolicy bool `json:"called_by_policy"`
 }
 
 // ScheduleRevisionDTO is one entry of the audit trail. Config is set only on

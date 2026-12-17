@@ -166,6 +166,76 @@ test.describe('policy call warnings', () => {
     expect(ids).toEqual(['umi', 'ada', 'bea', 'cy']);
   });
 
+  test('a schedule asks about who will take a call only where a policy calls it', async ({ page }) => {
+    const result = await page.evaluate(() => {
+      const W = window.PolicyWarnings;
+      const entries = [
+        { layer: 'l1', user_ids: ['ada'] },
+        { layer: 'l2', user_ids: ['cy'] },
+      ];
+      return {
+        called: W.scheduleCallPeople({ entries, called_by_policy: true }),
+        notCalled: W.scheduleCallPeople({ entries, called_by_policy: false }),
+        // A server that does not say.
+        silent: W.scheduleCallPeople({ entries }),
+        nothing: W.scheduleCallPeople(undefined),
+      };
+    });
+
+    expect(result.called).toEqual(['ada']);
+    expect(result.notCalled).toEqual([]);
+    expect(result.silent).toEqual([]);
+    expect(result.nothing).toEqual([]);
+  });
+
+  test('a schedule count is a caption, marked only when somebody is missed', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const W = window.PolicyWarnings;
+      const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      const state = (note: Element) => ({
+        text: note.textContent,
+        hidden: (note as HTMLElement).hidden,
+        marked: note.classList.contains('call-reach-attention'),
+        boxed: note.classList.contains('policy-builder-alert'),
+      });
+      const people = (reasons: string[]) => ({
+        people: reasons.map((reason, i) => ({ user_id: `u${i}`, reason })),
+      });
+
+      const missed = W.scheduleCallNote(['ada', 'bea'], async () => people(['no_number', '']));
+      const className = missed.className;
+      const checking = state(missed);
+      document.body.append(missed);
+      await settle();
+
+      const fine = W.scheduleCallNote(['ada', 'bea'], async () => people(['', '']));
+      document.body.append(fine);
+      await settle();
+
+      const failed = W.scheduleCallNote(['ada'], async () => {
+        throw new Error('offline');
+      });
+      document.body.append(failed);
+      await settle();
+
+      return { className, checking, missed: state(missed), fine: state(fine), failed: state(failed) };
+    });
+
+    expect(result.className).toBe('call-reach-note');
+    expect(result.checking).toEqual({
+      text: 'Checking who will take a call…', hidden: false, marked: false, boxed: false,
+    });
+    expect(result.missed).toEqual({
+      text: '1 of 2 will not take a call.', hidden: false, marked: true, boxed: false,
+    });
+    expect(result.fine).toEqual({
+      text: '0 of 2 will not take a call.', hidden: false, marked: false, boxed: false,
+    });
+    expect(result.failed).toEqual({
+      text: 'Could not check who will take a call.', hidden: false, marked: true, boxed: false,
+    });
+  });
+
   test('the count line never shows a phone number', async ({ page }) => {
     const result = await page.evaluate(async () => {
       const line = document.createElement('div');

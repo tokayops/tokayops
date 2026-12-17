@@ -6063,9 +6063,11 @@ body::before {
     height: 18px;
 }
 
-/* display:flex on the alert box beats the user-agent [hidden] rule. */
+/* display:flex on the alert box and the caption beats the user-agent [hidden]
+   rule. */
 .policy-call-warnings[hidden],
-.call-reach-line[hidden] {
+.call-reach-line[hidden],
+.call-reach-note[hidden] {
     display: none;
 }
 
@@ -6084,6 +6086,35 @@ body::before {
 .call-reach-line.policy-builder-alert {
     margin-bottom: 0;
     color: inherit;
+}
+
+/* A schedule's count is a caption, not a box. It is marked, by a status dot,
+   only when somebody will be missed or the check failed. */
+.call-reach-note {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    font-size: 0.8125rem;
+    color: var(--text-muted);
+}
+
+.call-reach-note.call-reach-attention {
+    color: var(--text-primary);
+}
+
+.call-reach-note.call-reach-attention::before {
+    content: '';
+    flex-shrink: 0;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--severity-warning);
+}
+
+/* Under the calendar's header: nearer its rule than the header's own margin,
+   and the day list keeps its distance. */
+.calendar-header + .call-reach-note {
+    margin: calc(var(--space-sm) - var(--space-md)) 0 var(--space-md);
 }
 
 /* Policy Meta Section */

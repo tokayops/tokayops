@@ -192,15 +192,20 @@ func (a *API) PostSchedulePreview(c echo.Context) error {
 	if err != nil {
 		return a.mapScheduleError(c, err)
 	}
+	called, err := a.calledByPolicy(c.Request().Context(), teamID)
+	if err != nil {
+		return a.mapScheduleError(c, err)
+	}
 
 	return c.JSON(http.StatusOK, SchedulePreviewResponse{
-		EvaluatedAt:   res.EvaluatedAt,
-		BaseVersion:   res.BaseVersion,
-		OnCallBefore:  onCallDTO(res.OnCallBefore),
-		OnCallAfter:   onCallDTO(res.OnCallAfter),
-		OnCallChanged: res.OnCallChanged,
-		Entries:       shiftDTOs(res.Entries),
-		Warnings:      warningDTOs(res.Warnings),
+		EvaluatedAt:    res.EvaluatedAt,
+		BaseVersion:    res.BaseVersion,
+		OnCallBefore:   onCallDTO(res.OnCallBefore),
+		OnCallAfter:    onCallDTO(res.OnCallAfter),
+		OnCallChanged:  res.OnCallChanged,
+		Entries:        shiftDTOs(res.Entries),
+		Warnings:       warningDTOs(res.Warnings),
+		CalledByPolicy: called,
 	})
 }
 
@@ -395,6 +400,24 @@ func (a *API) ListScheduleOverrides(c echo.Context) error {
 // revisionRoot resolves a team's schedule root for the read endpoints.
 func (a *API) revisionRoot(ctx context.Context, view scheduleconfig.ScheduleReadView, teamID string) (*scheduleconfig.ScheduleRoot, error) {
 	return view.GetScheduleRootByTeam(ctx, teamID)
+}
+
+// calledByPolicy says whether a Phone Call step targets the team's schedule. A
+// team with no schedule is called by nobody: there is nothing to target yet.
+func (a *API) calledByPolicy(ctx context.Context, teamID string) (bool, error) {
+	var called bool
+	err := a.scheduleRead.WithinSnapshot(ctx, func(view scheduleconfig.ScheduleReadView) error {
+		root, err := a.revisionRoot(ctx, view, teamID)
+		if errors.Is(err, scheduleconfig.ErrScheduleNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		called, err = a.store.ScheduleHasCallStep(ctx, root.ID)
+		return err
+	})
+	return called, err
 }
 
 func revisionLimit(raw string) (int, error) {

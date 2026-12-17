@@ -81,6 +81,8 @@ async function boot(page: Page) {
         valid_to: new Date(Date.now() + 7200_000).toISOString(),
         reason: 'cover',
       }],
+      // Who was asked about taking a call, one entry per ask.
+      reachAsks: [] as string[][],
     };
     w.__h = harness;
 
@@ -174,6 +176,13 @@ async function boot(page: Page) {
         },
         deleteOverride: async () => { harness.calls.deleted += 1; return {}; },
       },
+      calls: {
+        // u1 has no number; everybody else takes the call.
+        reachability: async (ids: string[]) => {
+          harness.reachAsks.push(ids);
+          return { people: ids.map(id => ({ user_id: id, reason: id === 'u1' ? 'no_number' : '' })) };
+        },
+      },
     };
 
     const utils = await import(modules.utils);
@@ -246,6 +255,11 @@ async function holdWrites(page: Page) {
 async function waitForToast(page: Page) {
   await page.waitForFunction(() =>
     document.querySelectorAll('#toast-container .toast').length > 0);
+}
+
+/** Everyone the page asked about who will take a call, one entry per ask. */
+async function reachAsks(page: Page): Promise<string[][]> {
+  return page.evaluate(() => (window as any).__h.reachAsks);
 }
 
 /**
@@ -749,4 +763,98 @@ test.describe('modal session', () => {
     await page.waitForFunction(() => (window as any).__h.saves.length === 2);
     await expect(page.locator('#handoff-group')).toBeEnabled();
   });
+
+  // Both schedule views count who will not take a call only where a policy
+  // calls the schedule, and say it as a caption: under the calendar's header,
+  // and under the handoffs the review step lists.
+  test('the calendar counts who will not take a call only where a policy calls the schedule',
+    async ({ page }) => {
+      await page.locator('.view-schedule-btn').click();
+      await page.locator('.calendar-list').waitFor({ state: 'attached' });
+
+      // The schedule as the harness describes it: no policy calls it, so
+      // nobody is asked and nothing is said - neither the caption nor the
+      // box it used to be.
+      await expect(page.locator('.call-reach-note')).toHaveCount(0);
+      await expect(page.locator('.call-reach-line')).toHaveCount(0);
+      expect(await reachAsks(page)).toEqual([]);
+
+      await page.evaluate(() => {
+        const render = (window as any).API.schedules.render;
+        (window as any).API.schedules.render = async (...args: unknown[]) =>
+          ({ ...(await render(...args)), called_by_policy: true });
+      });
+      await page.locator('#modal-close').click();
+      await page.locator('.view-schedule-btn').click();
+
+      const note = page.locator('.call-reach-note');
+      await expect(note).toHaveText('1 of 1 will not take a call.');
+      await expect(note).toHaveClass(/call-reach-attention/);
+      await expect(note).not.toHaveClass(/policy-builder-alert/);
+      await expect(page.locator('.call-reach-line')).toHaveCount(0);
+      expect(await reachAsks(page)).toEqual([['u1']]);
+
+      // Between the header and the days, and nowhere above them.
+      const placed = await page.evaluate(() => {
+        const header = document.querySelector('.calendar-header')!;
+        const isNote = (element: Element | null) =>
+          !!element?.classList.contains('call-reach-note');
+        return {
+          after: isNote(header.nextElementSibling),
+          before: isNote(header.previousElementSibling),
+          aboveDays: isNote(document.querySelector('.calendar-list')!.previousElementSibling),
+          notes: document.querySelectorAll('.call-reach-note').length,
+        };
+      });
+      expect(placed).toEqual({ after: true, before: false, aboveDays: true, notes: 1 });
+    });
+
+  test('the review step counts who will not take a call only where a policy calls the schedule',
+    async ({ page }) => {
+      // Somebody is on L1 in every preview from here on. Whether a policy
+      // calls the schedule is the part the page is told.
+      await page.evaluate(() => {
+        const harness = (window as any).__h;
+        harness.policyCalls = false;
+        const preview = (window as any).API.schedules.preview;
+        const from = new Date(Date.now() + 3600_000).toISOString();
+        const to = new Date(Date.now() + 7200_000).toISOString();
+        (window as any).API.schedules.preview = async (...args: unknown[]) => ({
+          ...(await preview(...args)),
+          ...(harness.policyCalls ? { called_by_policy: true } : {}),
+          entries: [{ start: from, end: to, layer: 'l1', source: 'rotation', user_ids: ['u1'] }],
+        });
+      });
+      await openEditor(page);
+      await page.locator('#schedule-form-submit').click();
+      await page.locator('.schedule-preview').waitFor({ state: 'attached' });
+      await expect(page.locator('.preview-shift'),
+        'u1 is drawn on L1, so there is somebody to count').toHaveCount(1);
+
+      await expect(page.locator('.call-reach-note')).toHaveCount(0);
+      await expect(page.locator('.call-reach-line')).toHaveCount(0);
+      expect(await reachAsks(page)).toEqual([]);
+
+      await page.locator('#preview-back').click();
+      await page.evaluate(() => { (window as any).__h.policyCalls = true; });
+      await page.locator('#schedule-form-submit').click();
+
+      const note = page.locator('.schedule-preview .call-reach-note');
+      await expect(note).toHaveText('1 of 1 will not take a call.');
+      await expect(note).toHaveClass(/call-reach-attention/);
+      await expect(note).not.toHaveClass(/policy-builder-alert/);
+      await expect(page.locator('.call-reach-line')).toHaveCount(0);
+      expect(await reachAsks(page)).toEqual([['u1']]);
+
+      // The last thing under the handoffs, which are who it counts.
+      const placed = await page.evaluate(() => {
+        const shifts = document.querySelector('.preview-shifts')!;
+        return {
+          inside: shifts.querySelector('.call-reach-note') !== null,
+          last: !!shifts.lastElementChild?.classList.contains('call-reach-note'),
+          notes: document.querySelectorAll('.call-reach-note').length,
+        };
+      });
+      expect(placed).toEqual({ inside: true, last: true, notes: 1 });
+    });
 });
